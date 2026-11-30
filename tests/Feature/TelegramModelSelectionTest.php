@@ -18,22 +18,23 @@ class TelegramModelSelectionTest extends TestCase
 
         $response = $this->getJson('/api/telegram/model')
             ->assertOk()
-            ->assertJsonPath('selected_model_id', 'yolov8n-chili')
-            ->assertJsonCount(2, 'models');
+            ->assertJsonPath('selected_model_id', 'yolov8n-chili-finetune')
+            ->assertJsonCount(3, 'models');
 
         $ids = array_column($response->json('models'), 'id');
-        $this->assertSame(['yolov8n-chili', 'cnn-5ch-chili'], $ids);
+        $this->assertSame(['yolov8n-chili', 'yolov8n-chili-finetune', 'cnn-5ch-chili'], $ids);
 
         $names = array_column($response->json('models'), 'name');
         $this->assertSame([
             'Yolov8n (Deteksi Penyakit Daun Cabai)',
+            'Hybrid YOLOv8n + CNN (Deteksi Penyakit Daun Cabai)',
             'CNN (Klasifikasi Penyakit Daun Cabai)',
         ], $names);
     }
 
     public function test_user_can_select_available_model(): void
     {
-        foreach (['cnn-5ch-chili', 'yolov8n-chili'] as $modelId) {
+        foreach (['cnn-5ch-chili', 'yolov8n-chili', 'yolov8n-chili-finetune'] as $modelId) {
             $this->postJson('/api/telegram/model', ['model_id' => $modelId])
                 ->assertOk()
                 ->assertJsonPath('selected_model_id', $modelId);
@@ -65,7 +66,7 @@ class TelegramModelSelectionTest extends TestCase
         $this->postJson('/api/chatbot/message', ['message' => 'model', 'source' => 'web'])
             ->assertOk()
             ->assertJsonPath('bot_reply.intent', 'select_model_menu')
-            ->assertJsonCount(2, 'bot_reply.metadata_json.models');
+            ->assertJsonCount(3, 'bot_reply.metadata_json.models');
     }
 
     public function test_chatbot_can_select_model_directly_by_name(): void

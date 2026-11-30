@@ -1,8 +1,8 @@
 {
   "info": {
     "_postman_id": "c6f4a0f4-4eb9-4c11-8c4e-chili-vision",
-    "name": "ChiliVision Laravel + MySQL API",
-    "description": "Koleksi Endpoint REST API Laravel + MySQL untuk Computer Vision Daun Cabai, Sensor Soil Moisture & DHT11 (Web > Chatbot > Database), Histori Penyemprotan Air & Pestisida, serta Penyemprotan Manual (Tombol Web & Command Chatbot).",
+    "name": "ChiliVision Laravel + MySQL API (QA Testing Suite)",
+    "description": "Koleksi Endpoint REST API Laravel + TiDB Cloud/MySQL untuk Health Check, Pemilihan Model AI (YOLOv8n, Hybrid YOLOv8n+CNN, Residual CNN 5-Ch), Deteksi Penyakit Daun, Sensor Soil Moisture & DHT22, Histori & Kontrol Penyemprotan, Polling ESP32, Ekspor CSV, serta Chatbot.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -17,6 +17,106 @@
   ],
   "item": [
     {
+      "name": "0a. Health Check & Status Layanan",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200/201 Success', function () { pm.expect(pm.response.code).to.be.oneOf([200, 201]); });",
+              "pm.test('Status ok & 3 model terdeteksi', function () {",
+              "    const body = pm.response.json();",
+              "    pm.expect(body.status).to.eql('ok');",
+              "    pm.expect(body.models).to.be.at.least(3);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/api/health"
+      }
+    },
+    {
+      "name": "0b. Daftar Model AI ONNX (YOLOv8n, Hybrid, CNN)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200/201 Success', function () { pm.expect(pm.response.code).to.be.oneOf([200, 201]); });",
+              "pm.test('Daftar model berisi 3 model aktif', function () {",
+              "    const models = pm.response.json();",
+              "    pm.expect(models).to.be.an('array').with.lengthOf(3);",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/api/models"
+      }
+    },
+    {
+      "name": "0c. Pilih Model Aktif - Hybrid YOLOv8n + CNN",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200/201 Success', function () { pm.expect(pm.response.code).to.be.oneOf([200, 201]); });",
+              "pm.test('Model aktif menjadi yolov8n-chili-finetune', function () {",
+              "    pm.expect(pm.response.json().selected_model_id).to.eql('yolov8n-chili-finetune');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"model_id\": \"yolov8n-chili-finetune\"\n}"
+        },
+        "url": "{{base_url}}/api/telegram/model"
+      }
+    },
+    {
+      "name": "0d. Snapshot Dashboard State",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200/201 Success', function () { pm.expect(pm.response.code).to.be.oneOf([200, 201]); });",
+              "pm.test('Payload dashboard lengkap', function () {",
+              "    const body = pm.response.json();",
+              "    pm.expect(body.status).to.eql('success');",
+              "    pm.expect(body).to.have.property('leaf_detection');",
+              "    pm.expect(body).to.have.property('analytics');",
+              "});"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/api/dashboard/state"
+      }
+    },
+    {
       "name": "1. API Gambar Daun - GET Deteksi Terakhir",
       "request": {
         "method": "GET",
@@ -25,7 +125,7 @@
       }
     },
     {
-      "name": "1b. API Gambar Daun - POST Deteksi (Skip DB Jika Daun Tidak Berubah)",
+      "name": "1b. API Gambar Daun - POST Deteksi (Hybrid YOLOv8n + CNN)",
       "request": {
         "method": "POST",
         "header": [],
@@ -39,11 +139,23 @@
             }
           ]
         },
-        "url": "{{base_url}}/api/leaf-image?model_id=yolov8n-chili&threshold=0.25"
+        "url": "{{base_url}}/api/leaf-image?model_id=yolov8n-chili-finetune&threshold=0.25"
       }
     },
     {
-      "name": "2a. API Sensor Soil Moisture - POST (Web > Chatbot > Database)",
+      "name": "2a. API Sensor Soil Moisture - POST",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200/201 Success', function () { pm.expect(pm.response.code).to.be.oneOf([200, 201]); });",
+              "pm.test('Status success', function () { pm.expect(pm.response.json().status).to.eql('success'); });"
+            ]
+          }
+        }
+      ],
       "request": {
         "method": "POST",
         "header": [
@@ -65,7 +177,19 @@
       }
     },
     {
-      "name": "3a. API Sensor DHT11 - POST (Web > Chatbot > Database)",
+      "name": "3a. API Sensor DHT22 - POST",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('HTTP 200/201 Success', function () { pm.expect(pm.response.code).to.be.oneOf([200, 201]); });",
+              "pm.test('Status success', function () { pm.expect(pm.response.json().status).to.eql('success'); });"
+            ]
+          }
+        }
+      ],
       "request": {
         "method": "POST",
         "header": [
@@ -75,19 +199,19 @@
           "mode": "raw",
           "raw": "{\n  \"temperature\": 30.8,\n  \"humidity\": 64.5,\n  \"source\": \"esp32\"\n}"
         },
-        "url": "{{base_url}}/api/sensor/dht11"
+        "url": "{{base_url}}/api/sensor/dht22"
       }
     },
     {
-      "name": "3b. API Sensor DHT11 - GET Data Terakhir",
+      "name": "3b. API Sensor DHT22 - GET Data Terakhir",
       "request": {
         "method": "GET",
         "header": [],
-        "url": "{{base_url}}/api/sensor/dht11"
+        "url": "{{base_url}}/api/sensor/dht22"
       }
     },
     {
-      "name": "4a. API Histori Penyemprotan Terakhir Pestisida - GET",
+      "name": "4a. API Histori Penyemprotan Pestisida - GET",
       "request": {
         "method": "GET",
         "header": [],
@@ -95,7 +219,7 @@
       }
     },
     {
-      "name": "4b. API Histori Penyemprotan Terakhir Pestisida - POST Simpan Waktu",
+      "name": "4b. API Histori Penyemprotan Pestisida - POST Simpan Waktu",
       "request": {
         "method": "POST",
         "header": [
@@ -103,13 +227,13 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"triggered_by\": \"esp32\",\n  \"duration_seconds\": 5,\n  \"leaf_condition\": \"Penyakit Daun Keriting\",\n  \"notes\": \"Penyemprotan pestisida terjadwal\"\n}"
+          "raw": "{\n  \"triggered_by\": \"esp32\",\n  \"duration_seconds\": 5,\n  \"leaf_condition\": \"Virus Keriting\",\n  \"notes\": \"Penyemprotan pestisida terjadwal\"\n}"
         },
         "url": "{{base_url}}/api/spray/pesticide/history"
       }
     },
     {
-      "name": "5a. API Histori Penyemprotan Terakhir Air - GET",
+      "name": "5a. API Histori Penyemprotan Air - GET",
       "request": {
         "method": "GET",
         "header": [],
@@ -117,7 +241,7 @@
       }
     },
     {
-      "name": "5b. API Histori Penyemprotan Terakhir Air - POST Simpan Waktu",
+      "name": "5b. API Histori Penyemprotan Air - POST Simpan Waktu",
       "request": {
         "method": "POST",
         "header": [
@@ -131,7 +255,7 @@
       }
     },
     {
-      "name": "6a. API Penyemprotan Manual - Semprot Air (Tombol Web)",
+      "name": "6a. API Penyemprotan Manual - Semprot Air",
       "request": {
         "method": "POST",
         "header": [
@@ -145,7 +269,7 @@
       }
     },
     {
-      "name": "6b. API Penyemprotan Manual - Semprot Pestisida (Tombol Web)",
+      "name": "6b. API Penyemprotan Manual - Semprot Pestisida",
       "request": {
         "method": "POST",
         "header": [
@@ -167,7 +291,7 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"message\": \"semprot air 5 detik\"\n}"
+          "raw": "{\n  \"message\": \"semprot air 5 detik\",\n  \"source\": \"web\"\n}"
         },
         "url": "{{base_url}}/api/chatbot/message"
       }
@@ -181,9 +305,33 @@
         ],
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"message\": \"semprot pestisida 5 detik\"\n}"
+          "raw": "{\n  \"message\": \"semprot pestisida 5 detik\",\n  \"source\": \"web\"\n}"
         },
         "url": "{{base_url}}/api/chatbot/message"
+      }
+    },
+    {
+      "name": "7a. ESP32 Poll Perintah & Status Penyakit Daun",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/api/esp32/poll"
+      }
+    },
+    {
+      "name": "7b. Status Hardware ESP32",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/api/hardware/esp32-status"
+      }
+    },
+    {
+      "name": "8. Ekspor Laporan CSV Deteksi Daun",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": "{{base_url}}/api/reports/export/leaf"
       }
     }
   ]
