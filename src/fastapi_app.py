@@ -25,6 +25,7 @@ from inference_cli import (  # noqa: E402
     DEFAULT_CLASS_NAMES,
     _get_yolo_ort_session,
     _infer_onnx_crop,
+    _infer_yolo_with_tiles,
     adjust_uniform_bg_leaf_probs,
     analyze_uniform_or_screen_leaf,
     crop_leaf_roi_with_padding,
@@ -32,16 +33,20 @@ from inference_cli import (  # noqa: E402
     format_class_name,
     is_non_leaf_class,
     is_valid_chili_leaf_box,
+    merge_per_leaf_yolo_detections,
     preprocess_cnn_5ch,
     run_onnx_yolo,
     select_primary_detection,
     suppress_overlapping_detections,
+    verify_detections_with_cnn,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env")
 YOLOV8_MODEL_PATH = PROJECT_ROOT / "models/yolov8n_chili.onnx"
 YOLOV8_NAMES_PATH = PROJECT_ROOT / "models/yolov8n_chili.names.json"
+YOLOV8_FT_MODEL_PATH = PROJECT_ROOT / "models/yolov8n_chili_finetune.onnx"
+YOLOV8_FT_NAMES_PATH = PROJECT_ROOT / "models/yolov8n_chili_finetune.names.json"
 CNN_MODEL_PATH = PROJECT_ROOT / "models/cnn_5ch_7kelas_hard_negative.onnx"
 CNN_NAMES_PATH = PROJECT_ROOT / "models/cnn_5ch_7kelas_hard_negative.names.json"
 SCORE_THRESHOLD = 0.25
@@ -51,6 +56,12 @@ MODEL_DEFINITIONS = {
         "name": "Yolov8n (Deteksi Penyakit Daun Cabai)",
         "path": YOLOV8_MODEL_PATH,
         "names_path": YOLOV8_NAMES_PATH,
+        "kind": "yolo",
+    },
+    "yolov8n-chili-finetune": {
+        "name": "Hybrid YOLOv8n + CNN (Deteksi Penyakit Daun Cabai)",
+        "path": YOLOV8_FT_MODEL_PATH,
+        "names_path": YOLOV8_FT_NAMES_PATH,
         "kind": "yolo",
     },
     "cnn-5ch-chili": {
@@ -176,7 +187,7 @@ def website() -> str:
 <body><main class="shell">
 <nav class="topbar"><div class="brand"><span class="brand-mark">✦</span><span>ChiliVision</span></div><a class="top-link" href="/docs">API Documentation ↗</a></nav>
 <section class="hero"><span class="eyebrow">AI-powered crop monitoring</span><h1>Kenali kesehatan daun cabai lebih cepat.</h1><p>ChiliVision membantu mengidentifikasi penyakit dan kondisi daun cabai dari kamera atau gambar menggunakan computer vision, sehingga keputusan perawatan bisa dibuat lebih tepat.</p></section>
-<section class="stats"><div class="stat"><strong>Two AI models</strong><span>YOLOv8n dan CNN 5-Channel</span></div><div class="stat"><strong>Real-time ready</strong><span>Preview kamera langsung</span></div><div class="stat"><strong>API-first</strong><span>Siap diintegrasikan ke IoT</span></div></section>
+<section class="stats"><div class="stat"><strong>Three AI modes</strong><span>YOLOv8n, Hybrid CNN, &amp; CNN 5-Ch</span></div><div class="stat"><strong>Real-time ready</strong><span>Preview kamera langsung</span></div><div class="stat"><strong>API-first</strong><span>Siap diintegrasikan ke IoT</span></div></section>
 <section class="workspace">
 <div class="card"><div class="card-title"><div><h2>Detection workspace</h2><p class="card-subtitle">Arahkan kamera ke daun atau upload foto untuk memulai analisis.</p></div><span class="pill">System ready</span></div>
 <div class="preview"><video id="video" autoplay playsinline hidden></video><img id="uploadedImage" alt="Gambar upload dengan hasil deteksi" hidden><canvas id="overlay" class="overlay" hidden></canvas><div id="placeholder" class="placeholder"><strong>Belum ada gambar untuk dianalisis</strong>Aktifkan kamera atau pilih foto daun cabai dari perangkat Anda.</div></div>
@@ -188,8 +199,8 @@ def website() -> str:
 </section><p class="footer">ChiliVision · Computer vision untuk pertanian yang lebih cerdas</p></main>
 <script>
 const video=document.getElementById("video"), uploadedImage=document.getElementById("uploadedImage"), overlay=document.getElementById("overlay"), overlayContext=overlay.getContext("2d"), placeholder=document.getElementById("placeholder"), cameraSelect=document.getElementById("cameraSelect"), camera=document.getElementById("camera"), predict=document.getElementById("predict"), upload=document.getElementById("upload"), uploadPredict=document.getElementById("uploadPredict"), showCamera=document.getElementById("showCamera"), uploadResult=document.getElementById("uploadResult"), model=document.getElementById("model"), mode=document.getElementById("mode"), status=document.getElementById("status"), result=document.getElementById("result"); let stream, detectionTimer=null, requestInFlight=false, uploadObjectUrl=null;
-function isLiveModel(){return model.value==="yolov8n-chili"}
-function getThreshold(){return isLiveModel()?"0.45":"0.25"}
+function isLiveModel(){return model.value==="yolov8n-chili"||model.value==="yolov8n-chili-finetune"}
+function getThreshold(){return "0.25"}
 function updateMode(){if(isLiveModel()){mode.textContent="Mode: live detection setiap 0,5 detik";predict.textContent="Mulai deteksi langsung"}else{mode.textContent="Mode foto sekali: klasifikasi penyakit tanpa bounding box";predict.textContent="Ambil foto & klasifikasi"}if(detectionTimer)stopDetection();clearBoxes()}
 fetch("/models").then(r=>r.json()).then(items=>{items.forEach(x=>{const o=document.createElement("option");o.value=x.id;o.textContent=x.name+(x.available?"":" — belum tersedia");o.disabled=!x.available;model.appendChild(o)});const active=items.find(x=>x.available);if(active)model.value=active.id;updateMode();status.textContent=active?"Model siap digunakan.":"Model belum ditemukan.";});
 model.addEventListener("change",updateMode);
@@ -300,17 +311,11 @@ async def predict(
             raw_probs = cnn_sess.run(None, {cnn_in: st})[0][0]
             probabilities = adjust_uniform_bg_leaf_probs(raw_probs, big_spots, names, is_screen=is_screen)
 
-        if probabilities is None and YOLOV8_MODEL_PATH.is_file() and min(rgb_np.shape[:2]) >= 32:
+        roi_yolo_path = YOLOV8_FT_MODEL_PATH if YOLOV8_FT_MODEL_PATH.is_file() else YOLOV8_MODEL_PATH
+        if probabilities is None and roi_yolo_path.is_file() and min(rgb_np.shape[:2]) >= 32:
             try:
-                yolo_sess, yolo_in = _get_yolo_ort_session(YOLOV8_MODEL_PATH)
-                h, w = rgb_np.shape[:2]
-                cand_dets = [
-                    d
-                    for d in _infer_onnx_crop(yolo_sess, yolo_in, names[:6], rgb_np, 0.20, 0, 0, w, h)
-                    if isinstance(d.get("bbox_xyxy"), list)
-                    and is_valid_chili_leaf_box(rgb_np, d["bbox_xyxy"])  # type: ignore[arg-type]
-                ]
-                cand_dets = suppress_overlapping_detections(cand_dets, iou_threshold=0.45)
+                cand_full, cand_tile = _infer_yolo_with_tiles(roi_yolo_path, names[:6], rgb_np, 0.20, fast_mode=False)
+                cand_dets = merge_per_leaf_yolo_detections(cand_full, cand_tile, rgb_np)
                 if cand_dets:
                     top_dets = sorted(cand_dets, key=lambda d: float(d["confidence"]), reverse=True)[:3]
                     valid_leaf_preds = []
@@ -386,6 +391,8 @@ async def predict(
     full_np = np_from_image(image)
     is_live_webcam = (file.filename or "").strip().lower() == "webcam.jpg"
     detections = run_onnx_yolo(yolo_path, names, full_np, eff_threshold, fast_mode=is_live_webcam)
+    if model_id == "yolov8n-chili-finetune":
+        detections = verify_detections_with_cnn(detections, full_np, fast_mode=is_live_webcam)
     primary = select_primary_detection(detections)
     return {
         "model_id": model_id,
