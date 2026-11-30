@@ -13,7 +13,7 @@ warnings.filterwarnings("ignore")
 from pathlib import Path
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CLASS_NAMES = [
@@ -40,6 +40,12 @@ MODEL_DEFINITIONS = {
         "name": "Yolov8n (Deteksi Penyakit Daun Cabai)",
         "path": PROJECT_ROOT / "models" / "yolov8n_chili.onnx",
         "names_path": PROJECT_ROOT / "models" / "yolov8n_chili.names.json",
+        "kind": "onnx_yolo",
+    },
+    "yolov8n-chili-finetune": {
+        "name": "Hybrid YOLOv8n + CNN (Deteksi Penyakit Daun Cabai)",
+        "path": PROJECT_ROOT / "models" / "yolov8n_chili_finetune.onnx",
+        "names_path": PROJECT_ROOT / "models" / "yolov8n_chili_finetune.names.json",
         "kind": "onnx_yolo",
     },
     "cnn-5ch-chili": {
@@ -151,73 +157,105 @@ def crop_leaf_roi_with_padding(
     return crop if crop.size > 0 else rgb_np
 
 
+def _leaf_color_metrics(rgb: np.ndarray, bbox_xyxy: list[float]) -> tuple[float, float, float, float, float] | None:
+    """Compute (foliage_ratio, chlorophyll_ratio, warm_chlorophyll_ratio, mean_s, std_v) inside bbox."""
+    h, w = rgb.shape[:2]
+    if len(bbox_xyxy) != 4:
+        return None
+    x1, y1, x2, y2 = bbox_xyxy
+    ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+    ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
+    if (ix2 - ix1) < 12 or (iy2 - iy1) < 12:
+        return None
+    crop = rgb[iy1:iy2, ix1:ix2]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+    r, g, b = crop[:, :, 0].astype(np.int16), crop[:, :, 1].astype(np.int16), crop[:, :, 2].astype(np.int16)
+    hsv_h, hsv_s, hsv_v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    foliage_px = (hsv_s >= 25) & (hsv_v >= 25) & (g >= r - 20) & ((g > b + 2) | ((hsv_h >= 18) & (hsv_h <= 95)))
+    chlorophyll_px = (hsv_s >= 28) & (hsv_v >= 26) & ((g - r) >= 3) & ((g - b) >= 3)
+    # Warm indoor lighting / yellowish chili leaf support: olive/yellow-green hue (21..92),
+    # strong saturation, clearly greener than blue (g - b >= 14), and not reddish/brownish (g >= r - 15).
+    warm_chlorophyll_px = (
+        (hsv_s >= 45)
+        & (hsv_v >= 28)
+        & (hsv_h >= 21)
+        & (hsv_h <= 92)
+        & ((g - b) >= 14)
+        & ((g - r) >= -15)
+    )
+    return (
+        float(foliage_px.mean()),
+        float(chlorophyll_px.mean()),
+        float(warm_chlorophyll_px.mean()),
+        float(hsv_s.mean()),
+        float(np.std(hsv_v)),
+    )
+
+
+def _has_strong_leaf_tissue(rgb: np.ndarray, bbox_xyxy: list[float]) -> bool:
+    """Return True when the bounding box clearly contains green/warm-lit chili leaf tissue."""
+    metrics = _leaf_color_metrics(rgb, bbox_xyxy)
+    if metrics is None:
+        return False
+    fol_ratio, chl_ratio, warm_ratio, mean_s, std_v = metrics
+    return bool(
+        mean_s >= 28.0
+        and std_v >= 8.0
+        and (
+            (fol_ratio >= 0.25 and chl_ratio >= 0.10)
+            or (fol_ratio >= 0.40 and warm_ratio >= 0.25)
+        )
+    )
+
+
 def is_valid_chili_leaf_box(
     rgb: np.ndarray,
     bbox_xyxy: list[float],
     class_name: str = "",
     confidence: float = 0.0,
 ) -> bool:
-    """Verify that a candidate bounding box contains genuine chili leaf tissue (supporting pale white-spotted leaves)."""
-    h, w = rgb.shape[:2]
-    if len(bbox_xyxy) != 4:
+    """Verify that a candidate bounding box contains genuine chili leaf tissue (supporting warm light & pale white-spotted leaves)."""
+    metrics = _leaf_color_metrics(rgb, bbox_xyxy)
+    if metrics is None:
         return False
-    x1, y1, x2, y2 = bbox_xyxy
-    ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
-    ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
-    if (ix2 - ix1) < 12 or (iy2 - iy1) < 12:
-        return False
-    crop = rgb[iy1:iy2, ix1:ix2]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    r, g, b = crop[:, :, 0].astype(np.int16), crop[:, :, 1].astype(np.int16), crop[:, :, 2].astype(np.int16)
-    hsv_h, hsv_s, hsv_v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    fol_ratio, chl_ratio, warm_ratio, mean_s, std_v = metrics
 
-    # Daun bercak putih berat (powdery mildew) di kamera indoor tetap memiliki jaringan daun hijau di sekitarnya;
-    # jangan meloloskan kotak dinding abu-abu/putih polos tanpa bukti klorofil.
+    # Daun bercak putih berat (powdery mildew) di kamera indoor cenderung pucat/putih sehingga saturasinya rendah
     cname_norm = class_name.strip().lower().replace("_", " ")
-    if float(hsv_s.mean()) < 26.0 and "putih" not in cname_norm:
+<<<<<<< Updated upstream
+    if "putih" in cname_norm and confidence >= 0.50:
+        non_skin_leaf = (g >= r - 10) & (hsv_v >= 28)
+        return bool(non_skin_leaf.mean() >= 0.35 and float(np.std(hsv_v)) >= 10.0)
+
+    if float(hsv_s.mean()) < 26.0:
         return False
     foliage_px = (hsv_s >= 25) & (hsv_v >= 25) & (g >= r - 20) & ((g > b + 2) | ((hsv_h >= 18) & (hsv_h <= 95)))
     chlorophyll_px = (hsv_s >= 28) & (hsv_v >= 26) & ((g - r) >= 3) & ((g - b) >= 3)
+    return bool(foliage_px.mean() >= 0.14 and chlorophyll_px.mean() >= 0.05)
+=======
+    if mean_s < 26.0 and "putih" not in cname_norm:
+        return False
     if "putih" in cname_norm and confidence >= 0.50:
+        h, w = rgb.shape[:2]
+        x1, y1, x2, y2 = bbox_xyxy
+        ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+        ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
+        crop = rgb[iy1:iy2, ix1:ix2]
+        hsv_v = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)[:, :, 2]
+        r, g = crop[:, :, 0].astype(np.int16), crop[:, :, 1].astype(np.int16)
         non_skin_leaf = (g >= r - 10) & (hsv_v >= 28)
         return bool(
             non_skin_leaf.mean() >= 0.35
-            and float(np.std(hsv_v)) >= 10.0
-            and foliage_px.mean() >= 0.14
-            and chlorophyll_px.mean() >= 0.04
+            and std_v >= 10.0
+            and fol_ratio >= 0.14
+            and (chl_ratio >= 0.04 or warm_ratio >= 0.18)
         )
-    return bool(foliage_px.mean() >= 0.14 and chlorophyll_px.mean() >= 0.05)
-
-
-def _is_valid_tile_detection(
-    rgb: np.ndarray,
-    det: dict[str, object],
-    tile_w: int,
-    tile_h: int,
-) -> bool:
-    """Reject giant tile-spanning bush/wall boxes from quadrant tiling unless densely filled with leaf tissue."""
-    box = det.get("bbox_xyxy")
-    if not isinstance(box, list) or len(box) != 4:
-        return False
-    x1, y1, x2, y2 = [float(v) for v in box]
-    bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
-    w_ratio = bw / max(1.0, float(tile_w))
-    h_ratio = bh / max(1.0, float(tile_h))
-    area_ratio = (bw * bh) / max(1.0, float(tile_w * tile_h))
-    if area_ratio < 0.55 and w_ratio < 0.85 and h_ratio < 0.85:
-        return True
-
-    h, w = rgb.shape[:2]
-    ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
-    ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
-    if (ix2 - ix1) < 12 or (iy2 - iy1) < 12:
-        return False
-    crop = rgb[iy1:iy2, ix1:ix2]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    r, g, b = crop[:, :, 0].astype(np.int16), crop[:, :, 1].astype(np.int16), crop[:, :, 2].astype(np.int16)
-    foliage_px = (hsv[:, :, 1] >= 28) & (hsv[:, :, 2] >= 25) & (g >= r - 12) & (g >= b + 2)
-    chlorophyll_px = (hsv[:, :, 1] >= 28) & (hsv[:, :, 2] >= 26) & ((g - r) >= 3) & ((g - b) >= 3)
-    return bool(foliage_px.mean() >= 0.62 and chlorophyll_px.mean() >= 0.35)
+    return bool(
+        (fol_ratio >= 0.14 and chl_ratio >= 0.05)
+        or (fol_ratio >= 0.35 and warm_ratio >= 0.22 and std_v >= 8.0)
+    )
+>>>>>>> Stashed changes
 
 
 def _analyze_uniform_canvas(
@@ -269,7 +307,7 @@ def _analyze_uniform_canvas(
         pm = cv2.morphologyEx(pm_raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
         pm_closed = cv2.morphologyEx(pm, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
         pr = (pm_closed > 0).mean()
-        green_px = (pm_closed > 0) & ((g - r) >= 4) & ((g - b) >= 2) & (hsv[:, :, 1] >= 20)
+        green_px = (pm_closed > 0) & (hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 74) & ((g - r) >= 4) & ((g - b) >= 8) & (hsv[:, :, 1] >= 20)
         if not (0.012 <= pr <= 0.65) or green_px.sum() < (pm_closed > 0).sum() * 0.35:
             pm_closed = None
 
@@ -286,7 +324,7 @@ def _analyze_uniform_canvas(
             pm, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_k, close_k))
         )
         pr = (pm_closed > 0).mean()
-        green_px = (pm_closed > 0) & ((g - r) >= 2) & ((g - b) >= 4) & (hsv[:, :, 1] >= s_min)
+        green_px = (pm_closed > 0) & (hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 74) & ((g - r) >= 2) & ((g - b) >= 8) & (hsv[:, :, 1] >= s_min)
         if not (0.012 <= pr <= 0.65) or green_px.sum() < (pm_closed > 0).sum() * 0.35:
             return None
 
@@ -497,89 +535,96 @@ def _get_cnn_ort_session() -> tuple[object, str] | None:
     return _CNN_ORT_CACHE
 
 
-def _build_masked_leaf_5ch(
-    crop_rgb: np.ndarray,
-    crop_mask: np.ndarray,
-    size: int = 128,
-    normalize: bool = False,
-) -> np.ndarray:
-    """Build (128, 128, 5) float32 tensor using the exact leaf mask instead of GrabCut."""
-    crop_res = cv2.resize(crop_rgb, (size, size), interpolation=cv2.INTER_AREA)
-    m = (cv2.resize(crop_mask, (size, size), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
-    m_clean = cv2.erode(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
-    if (m_clean > 0).mean() >= 0.08:
-        m = m_clean
-    if normalize:
-        img_f = crop_res.astype(np.float32)
-        for ch, (t_m, t_s) in enumerate([(140.0, 48.0), (175.0, 38.0), (45.0, 35.0)]):
-            vals = img_f[:, :, ch][m > 0]
-            if len(vals) > 10:
-                img_f[:, :, ch] = np.clip((img_f[:, :, ch] - vals.mean()) / (vals.std() + 1e-5) * t_s + t_m, 0, 255)
-        crop_res = img_f.astype(np.uint8)
-    interior = cv2.erode(m, _K_OPEN, iterations=1)
-    seg = cv2.bitwise_and(crop_res, crop_res, mask=m)
-    gray = cv2.cvtColor(crop_res, cv2.COLOR_RGB2GRAY)
-    clahe = cv2.bitwise_and(_CLAHE.apply(gray), m)
-    canny = cv2.bitwise_and(cv2.Canny(cv2.GaussianBlur(clahe, (3, 3), 0), 50, 150), interior)
-    return np.dstack([seg, clahe, canny]).astype(np.float32)
-
-
 def detect_foliage_contour_fallback(
     rgb: np.ndarray,
     names: list[str],
     conf_threshold: float,
     predict_batch_fn: object | None = None,
 ) -> tuple[list[dict[str, object]], np.ndarray | None]:
-    """Split plant foliage into per-leaf regions via distance-transform watershed and verify via 7-class CNN."""
-    orig_h, orig_w = rgb.shape[:2]
-    if orig_h < 64 or orig_w < 64:
+    """Locate foliage contours on cluttered/indoor/macro backgrounds and verify via 7-class CNN (rejecting Bukan Daun)."""
+    h, w = rgb.shape[:2]
+    if h < 64 or w < 64:
         return [], None
-
-    max_dim = max(orig_h, orig_w)
-    scale = 640.0 / max_dim if max_dim > 640 else 1.0
-    if scale < 1.0:
-        work = cv2.resize(
-            rgb,
-            (max(64, int(round(orig_w * scale))), max(64, int(round(orig_h * scale)))),
-            interpolation=cv2.INTER_AREA,
-        )
-    else:
-        work = rgb
-
-    h, w = work.shape[:2]
-    hsv = cv2.cvtColor(work, cv2.COLOR_RGB2HSV)
-    r, g, b = work[:, :, 0].astype(np.int16), work[:, :, 1].astype(np.int16), work[:, :, 2].astype(np.int16)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    r, g, b = rgb[:, :, 0].astype(np.int16), rgb[:, :, 1].astype(np.int16), rgb[:, :, 2].astype(np.int16)
     fmask = (
-        (hsv[:, :, 0] >= 22)
-        & (hsv[:, :, 0] <= 86)
+<<<<<<< Updated upstream
+        (hsv[:, :, 0] >= 24)
+        & (hsv[:, :, 0] <= 90)
         & (hsv[:, :, 1] >= 32)
-        & (hsv[:, :, 2] >= 26)
+        & (hsv[:, :, 2] >= 28)
         & (g >= r + 2)
         & (g >= b + 4)
+=======
+        (hsv[:, :, 0] >= 21)
+        & (hsv[:, :, 0] <= 74)
+        & (hsv[:, :, 2] >= 26)
+        & (
+            ((hsv[:, :, 1] >= 32) & (g >= r + 2) & (g >= b + 8))
+            | ((hsv[:, :, 1] >= 48) & (g >= r - 10) & (g >= b + 14))
+        )
+>>>>>>> Stashed changes
     ).astype(np.uint8) * 255
-    fmask = cv2.morphologyEx(fmask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-
-    num_comp, labels, stats, _ = cv2.connectedComponentsWithStats(fmask)
-    clean = np.zeros_like(fmask)
-    min_comp = max(150, int(0.0015 * float(h * w)))
-    for i in range(1, num_comp):
-        if stats[i, cv2.CC_STAT_AREA] >= min_comp:
-            clean[labels == i] = 255
-    if (clean > 0).sum() == 0:
+    fmask = cv2.morphologyEx(fmask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    fmask = cv2.morphologyEx(fmask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    cnts, _ = cv2.findContours(fmask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = max(6000.0, 0.03 * float(h * w))
+    cand_cnts = sorted(
+        [c for c in cnts if cv2.contourArea(c) >= min_area],
+        key=cv2.contourArea,
+        reverse=True,
+    )[:2]
+    if not cand_cnts:
         return [], None
 
-    dist = cv2.GaussianBlur(cv2.distanceTransform(clean, cv2.DIST_L2, 5), (5, 5), 0)
-    k = max(11, int(min(h, w) * 0.045) | 1)
-    dil = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
-    min_peak = max(3.5, float(dist.max()) * 0.16)
-    peaks = ((dist >= dil - 1e-4) & (dist >= min_peak)).astype(np.uint8)
-    _, peak_labels = cv2.connectedComponents(peaks)
-    inv_dist = np.clip(255.0 * (1.0 - dist / max(1e-5, float(dist.max()))), 0, 255).astype(np.uint8)
-    ws_markers = np.zeros_like(peak_labels, dtype=np.int32)
-    ws_markers[clean == 0] = 1
-    ws_markers[peak_labels > 0] = peak_labels[peak_labels > 0] + 1
-    ws_out = cv2.watershed(cv2.cvtColor(inv_dist, cv2.COLOR_GRAY2BGR), ws_markers)
+    cand_contours: list[tuple[np.ndarray, list[float], bool]] = []
+    tensors: list[np.ndarray] = []
+    norm_tensors: list[np.ndarray] = []
+    for c in cand_cnts:
+        x, y, bw, bh = cv2.boundingRect(c)
+        box = [round(float(x), 2), round(float(y), 2), round(float(x + bw), 2), round(float(y + bh), 2)]
+        if is_valid_chili_leaf_box(rgb, box):
+            m_full = np.zeros((h, w), dtype=np.uint8)
+            cv2.drawContours(m_full, [c], -1, 255, thickness=cv2.FILLED)
+            mask_b = m_full > 0
+            hull_a = max(1.0, cv2.contourArea(cv2.convexHull(c)))
+            sol = float(cv2.contourArea(c)) / hull_a
+            aspect = float(max(bw, bh)) / max(1.0, float(min(bw, bh)))
+            h_med = float(np.median(hsv[:, :, 0][mask_b]))
+            s_med = float(np.median(hsv[:, :, 1][mask_b]))
+            v_std = float(np.std(hsv[:, :, 2][mask_b]))
+            gr_med = float(np.median(g[mask_b] - r[mask_b]))
+            gb_med = float(np.median(g[mask_b] - b[mask_b]))
+            # Hue klorofil daun alami berada di 24..64 (menolak dinding cat hijau-mint >= 68)
+            strong_chlorophyll_blade = (
+                24.0 <= h_med <= 64.0
+                and sol >= 0.55
+                and aspect <= 3.8
+                and s_med >= 38.0
+                and v_std >= 12.0
+                and gr_med >= 4.0
+                and gb_med >= 12.0
+            )
+            cand_contours.append((c, box, strong_chlorophyll_blade))
+            tensors.append(preprocess_cnn_5ch(crop_leaf_roi_with_padding(rgb, box, pad_ratio=0.08), size=128)[0])
 
+<<<<<<< Updated upstream
+            crop_rgb = crop_leaf_roi_with_padding(rgb, box, pad_ratio=0.04)
+            crop_m = crop_leaf_roi_with_padding(m_full, box, pad_ratio=0.04)
+            img_f = cv2.resize(crop_rgb, (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+            m128 = (cv2.resize(crop_m, (128, 128), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
+            for ch, (t_m, t_s) in enumerate([(140.0, 48.0), (175.0, 38.0), (45.0, 35.0)]):
+                vals = img_f[:, :, ch][m128 > 0]
+                if len(vals) > 10:
+                    img_f[:, :, ch] = np.clip((img_f[:, :, ch] - vals.mean()) / (vals.std() + 1e-5) * t_s + t_m, 0, 255)
+            img_nu8 = img_f.astype(np.uint8)
+            seg_n = cv2.bitwise_and(img_nu8, img_nu8, mask=m128)
+            gray_n = cv2.cvtColor(img_nu8, cv2.COLOR_RGB2GRAY)
+            clahe_n = cv2.bitwise_and(_CLAHE.apply(gray_n), m128)
+            canny_n = cv2.bitwise_and(cv2.Canny(cv2.GaussianBlur(clahe_n, (3, 3), 0), 40, 120), cv2.erode(m128, _K_OPEN, iterations=1))
+            norm_tensors.append(np.dstack([seg_n, clahe_n, canny_n]).astype(np.float32))
+    if not cand_contours:
+=======
     cand_leaves: list[tuple[int, list[float], np.ndarray, np.ndarray, float, bool]] = []
     min_leaf_area = max(200, int(0.002 * float(h * w)))
     for mid in range(2, int(ws_out.max()) + 1):
@@ -615,11 +660,13 @@ def detect_foliage_contour_fallback(
         gr_med = float(np.median(gc[mask_b] - rc[mask_b]))
         gb_med = float(np.median(gc[mask_b] - bc[mask_b]))
         strong_chlorophyll_blade = (
-            24.0 <= h_med <= 64.0
+            21.0 <= h_med <= 72.0
             and s_med >= 36.0
             and v_std >= 10.0
-            and gr_med >= 4.0
-            and gb_med >= 10.0
+            and (
+                (gr_med >= 4.0 and gb_med >= 10.0)
+                or (s_med >= 50.0 and gr_med >= -10.0 and gb_med >= 18.0)
+            )
         )
 
         chroma = np.maximum(np.maximum(rc, gc), bc) - np.minimum(np.minimum(rc, gc), bc)
@@ -630,14 +677,11 @@ def detect_foliage_contour_fallback(
         cand_leaves.append((area, orig_box, rgb_crop, reg_crop, ws_ratio, strong_chlorophyll_blade))
 
     if not cand_leaves:
+>>>>>>> Stashed changes
         return [], None
 
-    cand_leaves.sort(key=lambda item: -item[0])
-    cand_leaves = cand_leaves[:8]
-
-    batch = np.stack([_build_masked_leaf_5ch(item[2], item[3], size=128, normalize=False) for item in cand_leaves], axis=0)
-    norm_batch = np.stack([_build_masked_leaf_5ch(item[2], item[3], size=128, normalize=True) for item in cand_leaves], axis=0)
-
+    batch = np.stack(tensors, axis=0)
+    norm_batch = np.stack(norm_tensors, axis=0)
     if predict_batch_fn is not None:
         probs_batch = predict_batch_fn(batch)  # type: ignore[operator]
         norm_probs_batch = predict_batch_fn(norm_batch)  # type: ignore[operator]
@@ -652,22 +696,15 @@ def detect_foliage_contour_fallback(
     dets: list[dict[str, object]] = []
     best_probs: np.ndarray | None = None
     best_score = -1.0
-    for (_, box, _, _, ws_ratio, strong_blade), probs_raw, probs_norm in zip(cand_leaves, probs_batch, norm_probs_batch):
-        probs_arr = np.asarray(probs_raw, dtype=np.float32).copy()
-        norm_arr = np.asarray(probs_norm, dtype=np.float32).copy()
-        cid_raw = int(np.argmax(probs_arr))
-        cname_raw = names[cid_raw] if 0 <= cid_raw < len(names) else f"Class {cid_raw}"
-        non_leaf_raw = float(probs_arr[6]) if len(probs_arr) > 6 else 0.0
-        # Jika prediksi mentah menolak daun berklorofil asli karena pencahayaan, gunakan versi ternormalisasi
-        if strong_blade and ((len(probs_arr) > 6 and cid_raw == 6) or is_non_leaf_class(cname_raw) or non_leaf_raw >= 0.50):
+    for (_, box, strong_blade), probs_gc, probs_norm in zip(cand_contours, probs_batch, norm_probs_batch):
+        probs_arr = np.asarray(probs_gc, dtype=np.float32)
+        norm_arr = np.asarray(probs_norm, dtype=np.float32)
+        cid_gc = int(np.argmax(probs_arr))
+        cname_gc = names[cid_gc] if 0 <= cid_gc < len(names) else f"Class {cid_gc}"
+        non_leaf_gc = float(probs_arr[6]) if len(probs_arr) > 6 else 0.0
+        # Jika GrabCut menolak karena pencahayaan indoor redup/meredup, gunakan prediksi blade daun yang sudah dinormalisasi
+        if strong_blade and ((len(probs_arr) > 6 and cid_gc == 6) or is_non_leaf_class(cname_gc) or non_leaf_gc >= 0.50):
             probs_arr = norm_arr
-
-        # Hindari false positive Bercak Putih pada daun sehat yang tidak memiliki bercak putih di interior helai daun
-        if len(probs_arr) >= 4 and int(np.argmax(probs_arr)) == 2 and ws_ratio < 0.02 and float(probs_arr[3]) >= 0.05:
-            probs_arr[2] *= 0.20
-            prob_sum = float(probs_arr.sum())
-            if prob_sum > 1e-6:
-                probs_arr /= prob_sum
 
         non_leaf_prob = float(probs_arr[6]) if len(probs_arr) > 6 else 0.0
         cid = int(np.argmax(probs_arr))
@@ -844,46 +881,47 @@ def merge_per_leaf_yolo_detections(
     tile_dets: list[dict[str, object]],
     rgb: np.ndarray,
 ) -> list[dict[str, object]]:
-    """Prefer per-leaf YOLO boxes: use tile sub-boxes when full-frame missed leaves or merged a multi-leaf sprig on a uniform bg."""
+    """Merge full-frame and quadrant-tile YOLO detections so small/distant pot leaves are never discarded."""
     full_clean = suppress_overlapping_detections(full_dets, iou_threshold=0.45)
     tile_clean = suppress_overlapping_detections(tile_dets, iou_threshold=0.45)
 
-    if len(tile_clean) >= 2 and len(tile_clean) > len(full_clean) and (not full_clean or analyze_uniform_or_screen_leaf(rgb) is not None):
-        kept_full: list[dict[str, object]] = []
-        for fd in full_clean:
-            fbox = fd.get("bbox_xyxy")
-            if not isinstance(fbox, list):
-                continue
-            fx1, fy1, fx2, fy2 = fbox
-            fa = max(1.0, (fx2 - fx1) * (fy2 - fy1))
-            contained = 0
-            for td in tile_clean:
-                tbox = td.get("bbox_xyxy")
-                if not isinstance(tbox, list):
-                    continue
-                tx1, ty1, tx2, ty2 = tbox
-                ta = max(1.0, (tx2 - tx1) * (ty2 - ty1))
-                ix = max(0.0, min(fx2, tx2) - max(fx1, tx1)) * max(0.0, min(fy2, ty2) - max(fy1, ty1))
-                if ix / ta >= 0.65 and ta < fa * 0.70:
-                    contained += 1
-            if contained < 2:
-                kept_full.append(fd)
-        merged = suppress_overlapping_detections(tile_clean + kept_full, iou_threshold=0.45)
-        if merged:
-            return merged
-
-    if full_clean:
+    if not tile_clean:
         return full_clean
-    return tile_clean
+    if not full_clean:
+        return tile_clean
+
+    kept_full: list[dict[str, object]] = []
+    for fd in full_clean:
+        fbox = fd.get("bbox_xyxy")
+        if not isinstance(fbox, list):
+            continue
+        fx1, fy1, fx2, fy2 = fbox
+        fa = max(1.0, (fx2 - fx1) * (fy2 - fy1))
+        contained = 0
+        for td in tile_clean:
+            tbox = td.get("bbox_xyxy")
+            if not isinstance(tbox, list):
+                continue
+            tx1, ty1, tx2, ty2 = tbox
+            ta = max(1.0, (tx2 - tx1) * (ty2 - ty1))
+            ix = max(0.0, min(fx2, tx2) - max(fx1, tx1)) * max(0.0, min(fy2, ty2) - max(fy1, ty1))
+            if ix / ta >= 0.65 and ta < fa * 0.70:
+                contained += 1
+        if contained < 2:
+            kept_full.append(fd)
+
+    merged = suppress_overlapping_detections(kept_full + tile_clean, iou_threshold=0.45)
+    return merged if merged else full_clean
 
 
-def run_onnx_yolo(
+def _infer_yolo_with_tiles(
     onnx_path: Path,
     names: list[str],
     rgb_np: np.ndarray,
     conf_threshold: float,
     fast_mode: bool = False,
-) -> list[dict[str, object]]:
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Run full-frame YOLO and overlapping 2x2 quadrant tiles (65%x65% each so center pot leaves stay whole)."""
     orig_h, orig_w = rgb_np.shape[:2]
     session, input_name = _get_yolo_ort_session(onnx_path)
 
@@ -899,21 +937,31 @@ def run_onnx_yolo(
             float(d.get("confidence", 0.0)),
         )
     ]
+    full_dets = suppress_overlapping_detections(full_dets, iou_threshold=0.45)
 
+    # In live webcam mode, skip tiling only when a close-up leaf already fills a large portion of the frame.
+    # For distant/pot webcam views (small leaves or 0 full-frame hits), run overlapping 2x2 tiles (~200ms).
+    has_closeup_leaf = False
     if fast_mode and full_dets:
-        return suppress_overlapping_detections(full_dets, iou_threshold=0.45)
+        frame_area = max(1.0, float(orig_w * orig_h))
+        for d in full_dets:
+            box = d.get("bbox_xyxy")
+            if isinstance(box, list) and len(box) == 4:
+                area_ratio = max(0.0, (float(box[2]) - float(box[0])) * (float(box[3]) - float(box[1]))) / frame_area
+                if area_ratio >= 0.18:
+                    has_closeup_leaf = True
+                    break
 
     tile_dets: list[dict[str, object]] = []
-    if not fast_mode and orig_w >= 320 and orig_h >= 320:
+    if (not fast_mode or not has_closeup_leaf) and orig_w >= 320 and orig_h >= 320:
         half_w, half_h = orig_w // 2, orig_h // 2
-        pad_x, pad_y = int(orig_w * 0.08), int(orig_h * 0.08)
+        pad_x, pad_y = int(orig_w * 0.15), int(orig_h * 0.15)
         for tx1, ty1, tx2, ty2 in [
             (0, 0, min(orig_w, half_w + pad_x), min(orig_h, half_h + pad_y)),
             (max(0, half_w - pad_x), 0, orig_w, min(orig_h, half_h + pad_y)),
             (0, max(0, half_h - pad_y), min(orig_w, half_w + pad_x), orig_h),
             (max(0, half_w - pad_x), max(0, half_h - pad_y), orig_w, orig_h),
         ]:
-            tile_w, tile_h = max(1, tx2 - tx1), max(1, ty2 - ty1)
             tile_dets.extend(
                 d
                 for d in _infer_onnx_crop(
@@ -927,10 +975,32 @@ def run_onnx_yolo(
                     str(d.get("class_name", "")),
                     float(d.get("confidence", 0.0)),
                 )
-                and _is_valid_tile_detection(rgb_np, d, tile_w, tile_h)
             )
 
-    if not full_dets:
+    return full_dets, tile_dets
+
+
+def run_onnx_yolo(
+    onnx_path: Path,
+    names: list[str],
+    rgb_np: np.ndarray,
+    conf_threshold: float,
+    fast_mode: bool = False,
+) -> list[dict[str, object]]:
+    full_dets, tile_dets = _infer_yolo_with_tiles(onnx_path, names, rgb_np, conf_threshold, fast_mode=fast_mode)
+
+    if not full_dets and not tile_dets:
+        # Jika model dasar yolov8n_chili.onnx gagal mendeteksi daun kecil di kamera pot/webcam,
+        # fallback ke model fine-tune webcam sebelum fallback kontur agar daun tetap terdeteksi.
+        ft_def = MODEL_DEFINITIONS.get("yolov8n-chili-finetune")
+        ft_path: Path | None = ft_def["path"] if ft_def else None  # type: ignore[assignment]
+        if ft_path is not None and ft_path.is_file() and ft_path.resolve() != onnx_path.resolve():
+            ft_full, ft_tile = _infer_yolo_with_tiles(ft_path, names, rgb_np, conf_threshold, fast_mode=fast_mode)
+            ft_merged = merge_per_leaf_yolo_detections(ft_full, ft_tile, rgb_np)
+            if ft_merged:
+                return ft_merged
+
+    if not full_dets and not tile_dets:
         white_bg_dets = detect_white_bg_yolo_boxes(rgb_np, names, conf_threshold)
         if white_bg_dets:
             return white_bg_dets
@@ -945,6 +1015,88 @@ def run_onnx_yolo(
 
     contour_dets, _ = detect_foliage_contour_fallback(rgb_np, names, conf_threshold)
     return suppress_overlapping_detections(contour_dets, iou_threshold=0.45)
+
+
+def verify_detections_with_cnn(
+    detections: list[dict[str, object]],
+    rgb_np: np.ndarray,
+    fast_mode: bool = False,
+) -> list[dict[str, object]]:
+    """Stage-2 Hybrid verification: crop top YOLO ROI boxes -> 5-Ch (GrabCut+CLAHE+Canny) -> Residual CNN 7-class."""
+    if not detections:
+        return detections
+    cnn_pair = _get_cnn_ort_session()
+    if cnn_pair is None:
+        return detections
+    cnn_sess, cnn_in = cnn_pair
+    cnn_def = MODEL_DEFINITIONS.get("cnn-5ch-chili")
+    cnn_names_path: Path | None = cnn_def["names_path"] if cnn_def else None  # type: ignore[assignment]
+    if cnn_names_path is not None and cnn_names_path.is_file():
+        cnn_names = [format_class_name(str(x)) for x in json.loads(cnn_names_path.read_text(encoding="utf-8"))]
+    else:
+        cnn_names = list(DEFAULT_CLASS_NAMES) + ["Bukan Daun"]
+
+    max_verify = 4 if fast_mode else 8
+    # Prioritize diseased detections first, then highest YOLO confidence
+    ranked_indices = sorted(
+        range(len(detections)),
+        key=lambda i: (
+            0 if not is_healthy_leaf_class(str(detections[i].get("class_name", ""))) else 1,
+            -float(detections[i].get("confidence", 0.0)),
+        ),
+    )[:max_verify]
+
+    valid_idx: list[int] = []
+    rois: list[np.ndarray] = []
+    for idx in ranked_indices:
+        box = detections[idx].get("bbox_xyxy")
+        if isinstance(box, list) and len(box) == 4 and (box[2] - box[0]) >= 12 and (box[3] - box[1]) >= 12:
+            crop = crop_leaf_roi_with_padding(rgb_np, box, pad_ratio=0.06)
+            rois.append(preprocess_cnn_5ch(crop, size=128)[0])
+            valid_idx.append(idx)
+
+    if not rois:
+        return detections
+
+    try:
+        probs_batch = cnn_sess.run(None, {cnn_in: np.stack(rois, axis=0)})[0]
+    except Exception:
+        return detections
+
+    rejected: set[int] = set()
+    updated = [dict(d) for d in detections]
+
+    for idx, probs in zip(valid_idx, probs_batch):
+        d = updated[idx]
+        y_conf = float(d.get("confidence", 0.0))
+        y_name = str(d.get("class_name", ""))
+        box = d.get("bbox_xyxy")
+        c_id = int(np.argmax(probs))
+        c_conf = float(probs[c_id])
+        c_name = cnn_names[c_id] if 0 <= c_id < len(cnn_names) else ""
+        p_nonleaf = float(probs[-1]) if len(probs) >= 7 else 0.0
+
+        d["cnn_verified"] = True
+        d["cnn_class_name"] = c_name
+        d["cnn_confidence"] = round(c_conf, 4)
+
+        # Rule 1: Only reject weak non-leaf false positives when CNN strongly flags Bukan Daun
+        # AND the crop lacks genuine green/warm-lit chili leaf tissue (never drop real webcam leaves).
+        has_leaf_tissue = isinstance(box, list) and _has_strong_leaf_tissue(rgb_np, box)
+        if is_non_leaf_class(c_name) and p_nonleaf >= 0.90 and y_conf < 0.35 and not has_leaf_tissue:
+            rejected.add(idx)
+            continue
+
+        # Rule 2: If Residual CNN confidently recognizes a valid leaf class (non-Bukan Daun), fuse/refine
+        if not is_non_leaf_class(c_name) and c_conf >= 0.60:
+            if c_name.strip().lower() == y_name.strip().lower():
+                d["confidence"] = round(0.55 * y_conf + 0.45 * c_conf, 6)
+            elif c_conf >= 0.78:
+                d["class_id"] = c_id
+                d["class_name"] = c_name
+                d["confidence"] = round(0.40 * y_conf + 0.60 * c_conf, 6)
+
+    return [d for i, d in enumerate(updated) if i not in rejected]
 
 
 def main() -> int:
@@ -969,7 +1121,7 @@ def main() -> int:
         return 1
 
     try:
-        image = ImageOps.exif_transpose(Image.open(args.image)).convert("RGB")
+        image = Image.open(args.image).convert("RGB")
     except Exception as exc:
         print(json.dumps({"error": f"File bukan gambar valid: {exc}"}))
         return 1
@@ -997,20 +1149,17 @@ def main() -> int:
             raw_probs = session.run(None, {input_name: st})[0][0]
             probabilities = adjust_uniform_bg_leaf_probs(raw_probs, big_spots, names, is_screen=is_screen)
 
-        yolo_def = MODEL_DEFINITIONS.get("yolov8n-chili")
-        yolo_onnx_path: Path | None = yolo_def["path"] if yolo_def else None  # type: ignore[assignment]
+        yolo_ft_def = MODEL_DEFINITIONS.get("yolov8n-chili-finetune")
+        yolo_base_def = MODEL_DEFINITIONS.get("yolov8n-chili")
+        yolo_onnx_path: Path | None = (
+            yolo_ft_def["path"]  # type: ignore[assignment]
+            if yolo_ft_def and yolo_ft_def["path"].is_file()  # type: ignore[union-attr]
+            else (yolo_base_def["path"] if yolo_base_def else None)  # type: ignore[assignment]
+        )
         if probabilities is None and yolo_onnx_path is not None and yolo_onnx_path.is_file() and min(rgb_np.shape[:2]) >= 32:
             try:
-                yolo_sess = ort.InferenceSession(str(yolo_onnx_path), providers=["CPUExecutionProvider"])
-                yolo_in = yolo_sess.get_inputs()[0].name
-                h, w = rgb_np.shape[:2]
-                leaf_dets = [
-                    d
-                    for d in _infer_onnx_crop(yolo_sess, yolo_in, names[:6], rgb_np, 0.20, 0, 0, w, h)
-                    if isinstance(d.get("bbox_xyxy"), list)
-                    and is_valid_chili_leaf_box(rgb_np, d["bbox_xyxy"])  # type: ignore[arg-type]
-                ]
-                leaf_dets = suppress_overlapping_detections(leaf_dets, iou_threshold=0.45)
+                leaf_full, leaf_tile = _infer_yolo_with_tiles(yolo_onnx_path, names[:6], rgb_np, 0.20, fast_mode=False)
+                leaf_dets = merge_per_leaf_yolo_detections(leaf_full, leaf_tile, rgb_np)
                 if leaf_dets:
                     top_dets = sorted(leaf_dets, key=lambda d: float(d["confidence"]), reverse=True)[:3]
                     valid_leaf_preds: list[tuple[np.ndarray, float]] = []
@@ -1089,6 +1238,8 @@ def main() -> int:
 
     yolo_threshold = float(np.clip(args.threshold, 0.10, 0.95))
     detections = run_onnx_yolo(model_path, names, rgb_np, yolo_threshold)
+    if args.model_id == "yolov8n-chili-finetune":
+        detections = verify_detections_with_cnn(detections, rgb_np, fast_mode=False)
     primary = select_primary_detection(detections)
     payload = {
         "model_id": args.model_id,
