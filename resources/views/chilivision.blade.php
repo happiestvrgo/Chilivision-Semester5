@@ -1654,6 +1654,11 @@
                                 'available' => is_file($modelsDir . DIRECTORY_SEPARATOR . 'yolov8n_chili.onnx'),
                             ],
                             [
+                                'id' => 'yolov8n-chili-finetune',
+                                'name' => 'Hybrid YOLOv8n + CNN (Deteksi Penyakit Daun Cabai)',
+                                'available' => is_file($modelsDir . DIRECTORY_SEPARATOR . 'yolov8n_chili_finetune.onnx'),
+                            ],
+                            [
                                 'id' => 'cnn-5ch-chili',
                                 'name' => 'CNN (Klasifikasi Penyakit Daun Cabai)',
                                 'available' => is_file($modelsDir . DIRECTORY_SEPARATOR . 'cnn_5ch_7kelas_hard_negative.onnx'),
@@ -1662,7 +1667,7 @@
                     @endphp
                     <select id="model">
                         @foreach($initialModels as $idx => $m)
-                            <option value="{{ $m['id'] }}" {{ !$m['available'] ? 'disabled' : '' }} {{ $idx === 0 ? 'selected' : '' }}>
+                            <option value="{{ $m['id'] }}" {{ !$m['available'] ? 'disabled' : '' }} {{ $m['id'] === 'yolov8n-chili-finetune' ? 'selected' : '' }}>
                                 {{ $m['name'] }}{{ !$m['available'] ? ' — belum tersedia' : '' }}
                             </option>
                         @endforeach
@@ -1737,8 +1742,8 @@
                     <div class="chat-quick-chips">
                         <button type="button" class="chip" onclick="sendQuickCommand('/status')">📊 Status</button>
                         <button type="button" class="chip" onclick="sendQuickCommand('model')">🧠 Model</button>
-                        <button type="button" class="chip" onclick="sendQuickCommand('/semprot_air')">💧 Semprot Air (5s)</button>
-                        <button type="button" class="chip" onclick="sendQuickCommand('/semprot_pestisida')">🧪 Semprot Pestisida (5s)</button>
+                        <button type="button" class="chip" onclick="sendQuickCommand('/semprot_air')">💧 Semprot Air (2s)</button>
+                        <button type="button" class="chip" onclick="sendQuickCommand('/semprot_pestisida')">🧪 Semprot Pestisida (2s)</button>
                         <button type="button" class="chip" onclick="sendQuickCommand('/cek_daun')">🍃 Cek Daun</button>
                         <button type="button" class="chip" onclick="sendQuickCommand('/cek_tanah')">🌱 Cek Tanah</button>
                         <button type="button" class="chip" onclick="sendQuickCommand('/cek_suhu')">🌡️ Cek Suhu</button>
@@ -1782,7 +1787,7 @@
 
             <div style="margin-bottom:12px;">
                 <label class="field-label" for="sprayDuration">⏱️ Durasi Penyemprotan Manual (detik)</label>
-                <input type="number" id="sprayDuration" value="5" min="1" max="60">
+                <input type="number" id="sprayDuration" value="2" min="1" max="60" autocomplete="off">
             </div>
 
             <div class="toolbar" style="margin-bottom:14px;">
@@ -2090,7 +2095,7 @@
         userCustomThreshold = false;
 
     function isLiveModel() {
-        return model.value === "yolov8n-chili";
+        return model.value === "yolov8n-chili" || model.value === "yolov8n-chili-finetune";
     }
     function getRecommendedThreshold() {
         return isLiveModel() ? 0.25 : 0.50;
@@ -2731,7 +2736,7 @@
                     if (m.intent === "ask_pesticide_confirmation" && !meta.confirmation_handled) {
                         inlineButtons = `
                             <div class="chat-inline-actions">
-                                <button type="button" class="chat-inline-btn confirm-yes" onclick="sendQuickCommand('ya')">✅ Ya, Semprot Pestisida (5s)</button>
+                                <button type="button" class="chat-inline-btn confirm-yes" onclick="sendQuickCommand('ya')">✅ Ya, Semprot Pestisida (2s)</button>
                                 <button type="button" class="chat-inline-btn confirm-no" onclick="sendQuickCommand('tidak')">❌ Tidak, Jangan Semprot</button>
                             </div>
                         `;
@@ -3195,7 +3200,7 @@
     }
 
     async function triggerManualSprayFromWeb(type) {
-        const duration = parseInt(document.getElementById("sprayDuration").value || "5", 10);
+        const duration = parseInt(document.getElementById("sprayDuration").value || "2", 10);
         const btn = type === "pesticide" ? document.getElementById("btnManualPesticide") : document.getElementById("btnManualWater");
         const originalText = btn.textContent;
         btn.disabled = true;

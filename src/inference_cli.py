@@ -223,17 +223,6 @@ def is_valid_chili_leaf_box(
 
     # Daun bercak putih berat (powdery mildew) di kamera indoor cenderung pucat/putih sehingga saturasinya rendah
     cname_norm = class_name.strip().lower().replace("_", " ")
-<<<<<<< Updated upstream
-    if "putih" in cname_norm and confidence >= 0.50:
-        non_skin_leaf = (g >= r - 10) & (hsv_v >= 28)
-        return bool(non_skin_leaf.mean() >= 0.35 and float(np.std(hsv_v)) >= 10.0)
-
-    if float(hsv_s.mean()) < 26.0:
-        return False
-    foliage_px = (hsv_s >= 25) & (hsv_v >= 25) & (g >= r - 20) & ((g > b + 2) | ((hsv_h >= 18) & (hsv_h <= 95)))
-    chlorophyll_px = (hsv_s >= 28) & (hsv_v >= 26) & ((g - r) >= 3) & ((g - b) >= 3)
-    return bool(foliage_px.mean() >= 0.14 and chlorophyll_px.mean() >= 0.05)
-=======
     if mean_s < 26.0 and "putih" not in cname_norm:
         return False
     if "putih" in cname_norm and confidence >= 0.50:
@@ -255,7 +244,6 @@ def is_valid_chili_leaf_box(
         (fol_ratio >= 0.14 and chl_ratio >= 0.05)
         or (fol_ratio >= 0.35 and warm_ratio >= 0.22 and std_v >= 8.0)
     )
->>>>>>> Stashed changes
 
 
 def _analyze_uniform_canvas(
@@ -548,14 +536,6 @@ def detect_foliage_contour_fallback(
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     r, g, b = rgb[:, :, 0].astype(np.int16), rgb[:, :, 1].astype(np.int16), rgb[:, :, 2].astype(np.int16)
     fmask = (
-<<<<<<< Updated upstream
-        (hsv[:, :, 0] >= 24)
-        & (hsv[:, :, 0] <= 90)
-        & (hsv[:, :, 1] >= 32)
-        & (hsv[:, :, 2] >= 28)
-        & (g >= r + 2)
-        & (g >= b + 4)
-=======
         (hsv[:, :, 0] >= 21)
         & (hsv[:, :, 0] <= 74)
         & (hsv[:, :, 2] >= 26)
@@ -563,7 +543,6 @@ def detect_foliage_contour_fallback(
             ((hsv[:, :, 1] >= 32) & (g >= r + 2) & (g >= b + 8))
             | ((hsv[:, :, 1] >= 48) & (g >= r - 10) & (g >= b + 14))
         )
->>>>>>> Stashed changes
     ).astype(np.uint8) * 255
     fmask = cv2.morphologyEx(fmask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     fmask = cv2.morphologyEx(fmask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
@@ -608,7 +587,6 @@ def detect_foliage_contour_fallback(
             cand_contours.append((c, box, strong_chlorophyll_blade))
             tensors.append(preprocess_cnn_5ch(crop_leaf_roi_with_padding(rgb, box, pad_ratio=0.08), size=128)[0])
 
-<<<<<<< Updated upstream
             crop_rgb = crop_leaf_roi_with_padding(rgb, box, pad_ratio=0.04)
             crop_m = crop_leaf_roi_with_padding(m_full, box, pad_ratio=0.04)
             img_f = cv2.resize(crop_rgb, (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
@@ -624,60 +602,6 @@ def detect_foliage_contour_fallback(
             canny_n = cv2.bitwise_and(cv2.Canny(cv2.GaussianBlur(clahe_n, (3, 3), 0), 40, 120), cv2.erode(m128, _K_OPEN, iterations=1))
             norm_tensors.append(np.dstack([seg_n, clahe_n, canny_n]).astype(np.float32))
     if not cand_contours:
-=======
-    cand_leaves: list[tuple[int, list[float], np.ndarray, np.ndarray, float, bool]] = []
-    min_leaf_area = max(200, int(0.002 * float(h * w)))
-    for mid in range(2, int(ws_out.max()) + 1):
-        reg = ((ws_out == mid) & (clean > 0)).astype(np.uint8) * 255
-        area = int((reg > 0).sum())
-        if area < min_leaf_area:
-            continue
-        ys, xs = np.where(reg > 0)
-        x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
-        bw, bh = x2 - x1, y2 - y1
-        if bw < 16 or bh < 16 or (max(bw, bh) / max(1, min(bw, bh))) > 4.2:
-            continue
-
-        orig_box = [
-            round(float(np.clip(x1 / scale, 0.0, float(orig_w))), 2),
-            round(float(np.clip(y1 / scale, 0.0, float(orig_h))), 2),
-            round(float(np.clip(x2 / scale, 0.0, float(orig_w))), 2),
-            round(float(np.clip(y2 / scale, 0.0, float(orig_h))), 2),
-        ]
-        if not is_valid_chili_leaf_box(rgb, orig_box):
-            continue
-
-        reg_crop = reg[y1:y2, x1:x2]
-        rgb_crop = work[y1:y2, x1:x2]
-        hsv_crop = hsv[y1:y2, x1:x2]
-        rc = rgb_crop[:, :, 0].astype(np.int16)
-        gc = rgb_crop[:, :, 1].astype(np.int16)
-        bc = rgb_crop[:, :, 2].astype(np.int16)
-        mask_b = reg_crop > 0
-        h_med = float(np.median(hsv_crop[:, :, 0][mask_b]))
-        s_med = float(np.median(hsv_crop[:, :, 1][mask_b]))
-        v_std = float(np.std(hsv_crop[:, :, 2][mask_b]))
-        gr_med = float(np.median(gc[mask_b] - rc[mask_b]))
-        gb_med = float(np.median(gc[mask_b] - bc[mask_b]))
-        strong_chlorophyll_blade = (
-            21.0 <= h_med <= 72.0
-            and s_med >= 36.0
-            and v_std >= 10.0
-            and (
-                (gr_med >= 4.0 and gb_med >= 10.0)
-                or (s_med >= 50.0 and gr_med >= -10.0 and gb_med >= 18.0)
-            )
-        )
-
-        chroma = np.maximum(np.maximum(rc, gc), bc) - np.minimum(np.minimum(rc, gc), bc)
-        eroded = cv2.erode(reg_crop, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
-        ws_ratio = float(
-            (eroded & (hsv_crop[:, :, 2] >= 175) & (hsv_crop[:, :, 1] <= 38) & (chroma <= 28)).sum()
-        ) / max(1, int(eroded.sum()))
-        cand_leaves.append((area, orig_box, rgb_crop, reg_crop, ws_ratio, strong_chlorophyll_blade))
-
-    if not cand_leaves:
->>>>>>> Stashed changes
         return [], None
 
     batch = np.stack(tensors, axis=0)

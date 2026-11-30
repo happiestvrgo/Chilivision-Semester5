@@ -1,0 +1,23 @@
+{
+  "runtime": "100% ONNX Runtime (YOLOv8n ONNX + Residual CNN ONNX)",
+  "conf_threshold": 0.6,
+  "test_images": 184,
+  "total_gt_leaves": 255,
+  "total_yolo_detections": 249,
+  "matched_boxes_iou50": 224,
+  "box_recall_yolo": 0.8784313725490196,
+  "cnn_accuracy_on_yolo_crops": 0.9776785714285714,
+  "cnn_macro_f1_on_yolo_crops": 0.9731159966574489,
+  "yolo_cls_accuracy_on_matched": 1.0,
+  "e2e_exact_tp": 219,
+  "e2e_precision": 0.8830645161290323,
+  "e2e_recall": 0.8588235294117647,
+  "e2e_f1": 0.8707753479125249,
+  "filtered_non_leaf_by_cnn": 1,
+  "fp_yolo_before_cnn_filter": 25,
+  "fp_after_cnn_filter": 24,
+  "avg_time_yolo_ms": 83.37033586908744,
+  "avg_time_prep_ms": 140.21938804351362,
+  "avg_time_cnn_ms": 12.721808151779797,
+  "avg_time_total_ms": 236.31153206438086
+}
