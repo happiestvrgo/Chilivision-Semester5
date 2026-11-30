@@ -30,6 +30,14 @@ class LeafInferenceService
                 'kind' => 'yolo',
                 'default_threshold' => 0.25,
             ],
+            'yolov8n-chili-finetune' => [
+                'id' => 'yolov8n-chili-finetune',
+                'name' => 'Hybrid YOLOv8n + CNN (Deteksi Penyakit Daun Cabai)',
+                'filename' => 'yolov8n_chili_finetune.onnx',
+                'path' => $modelsDir.DIRECTORY_SEPARATOR.'yolov8n_chili_finetune.onnx',
+                'kind' => 'yolo',
+                'default_threshold' => 0.25,
+            ],
             'cnn-5ch-chili' => [
                 'id' => 'cnn-5ch-chili',
                 'name' => 'CNN (Klasifikasi Penyakit Daun Cabai)',
@@ -42,13 +50,13 @@ class LeafInferenceService
     }
 
     /**
-     * Ambil ID model aktif (default: yolov8n-chili).
+     * Ambil ID model aktif (default: yolov8n-chili-finetune / Hybrid Webcam + Residual CNN).
      */
     public function getSelectedModelId(): string
     {
-        $selected = (string) Cache::get('telegram_selected_model', 'yolov8n-chili');
+        $selected = (string) Cache::get('telegram_selected_model', 'yolov8n-chili-finetune');
 
-        return array_key_exists($selected, $this->getModelDefinitions()) ? $selected : 'yolov8n-chili';
+        return array_key_exists($selected, $this->getModelDefinitions()) ? $selected : 'yolov8n-chili-finetune';
     }
 
     /**
@@ -58,6 +66,7 @@ class LeafInferenceService
     {
         $normalized = trim(preg_replace('/\s+/', ' ', $lower) ?? '');
         $patterns = [
+            'yolov8n-chili-finetune' => ['hybrid yolov8n + cnn', 'hybrid yolov8n cnn', 'hybrid yolo cnn', 'gabungan yolov8n dan cnn', 'gabungan yolo dan cnn', 'gabungan', 'hybrid', 'yolov8n-chili-finetune', 'yolov8n finetune', 'yolo finetune', 'yolov8n fine tune', 'fine-tune', 'finetune', 'fine tune'],
             'yolov8n-chili' => ['yolov8n-chili', 'yolov8n', 'yolo v8n', 'yolo v8', 'yolov8', 'yolo8'],
             'cnn-5ch-chili' => ['cnn-5ch-chili', 'cnn-6ch-chili', 'cnn 5-channel', 'cnn 5 channel', 'cnn 5ch', 'cnn5ch', 'cnn 6-channel', 'cnn 6 channel', 'cnn 6ch', 'cnn6ch', 'cnn'],
         ];
@@ -392,15 +401,25 @@ class LeafInferenceService
         $online = false;
 
         if ($enabled && ! Cache::get('fastapi_inference_offline', false)) {
-            try {
-                $res = Http::connectTimeout(1)->timeout(2)->get($url.'/health');
-                $online = $res->successful() && is_array($res->json()) && (($res->json('status') ?? '') !== '');
-                if (! $online) {
+            $probe = static function () use ($url): bool {
+                try {
+                    $res = Http::connectTimeout(1)->timeout(2)->get($url.'/health');
+                    $ok = $res->successful() && is_array($res->json()) && (($res->json('status') ?? '') !== '');
+                    if (! $ok) {
+                        Cache::put('fastapi_inference_offline', true, now()->addSeconds(30));
+                    }
+
+                    return $ok;
+                } catch (\Throwable) {
                     Cache::put('fastapi_inference_offline', true, now()->addSeconds(30));
+
+                    return false;
                 }
-            } catch (\Throwable) {
-                Cache::put('fastapi_inference_offline', true, now()->addSeconds(30));
-            }
+            };
+
+            $online = app()->runningUnitTests()
+                ? $probe()
+                : (bool) Cache::remember('fastapi_engine_status_online', now()->addSeconds(10), $probe);
         }
 
         return [

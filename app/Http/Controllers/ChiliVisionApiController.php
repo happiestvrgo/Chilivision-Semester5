@@ -143,7 +143,7 @@ class ChiliVisionApiController extends Controller
     /**
      * @return array{ok: bool, error?: string, schedule?: array<string, mixed>}
      */
-    private function applyPesticideTargetSchedule(string $datetimeInput, int $duration = 5): array
+    private function applyPesticideTargetSchedule(string $datetimeInput, int $duration = 2): array
     {
         return $this->pesticideSchedule->applyTargetDatetime(
             $datetimeInput,
@@ -229,7 +229,8 @@ class ChiliVisionApiController extends Controller
     }
 
     /**
-     * Kirim pesan otomatis ke Telegram jika TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID diatur di .env
+     * Kirim pesan otomatis ke Telegram jika TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID diatur di .env.
+     * Pada request HTTP langsung, pengiriman dijalankan via defer() agar respons API/Web/ESP32 tidak tertahan.
      */
     private function notifyTelegramIfConfigured(string $markdownText, ?string $overrideChatId = null, ?array $inlineKeyboard = null): void
     {
@@ -245,46 +246,61 @@ class ChiliVisionApiController extends Controller
             return;
         }
 
-        try {
-            $cleanText = str_replace('**', '*', $markdownText);
-            if (mb_strlen($cleanText) > 4000) {
-                $cleanText = mb_substr($cleanText, 0, 3997).'...';
-            }
-            $payload = [
-                'chat_id' => $chatId,
-                'text' => $cleanText,
-                'parse_mode' => 'Markdown',
-            ];
-            if ($inlineKeyboard !== null) {
-                $payload['reply_markup'] = [
-                    'inline_keyboard' => $inlineKeyboard,
+        $sendNow = function () use ($botToken, $chatId, $markdownText, $inlineKeyboard): void {
+            try {
+                $cleanText = str_replace('**', '*', $markdownText);
+                if (mb_strlen($cleanText) > 4000) {
+                    $cleanText = mb_substr($cleanText, 0, 3997).'...';
+                }
+                $payload = [
+                    'chat_id' => $chatId,
+                    'text' => $cleanText,
+                    'parse_mode' => 'Markdown',
                 ];
-            }
-            $telegramHttp = fn () => Http::withoutVerifying()
-                ->withOptions(['force_ip_resolve' => 'v4'])
-                ->connectTimeout(3)
-                ->timeout(6);
+                if ($inlineKeyboard !== null) {
+                    $payload['reply_markup'] = [
+                        'inline_keyboard' => $inlineKeyboard,
+                    ];
+                }
+                $telegramHttp = fn () => Http::withoutVerifying()
+                    ->withOptions(['force_ip_resolve' => 'v4'])
+                    ->connectTimeout(5)
+                    ->timeout(10);
 
-            $res = $telegramHttp()->post("https://api.telegram.org/bot{$botToken}/sendMessage", $payload);
+                $res = $telegramHttp()->post("https://api.telegram.org/bot{$botToken}/sendMessage", $payload);
 
-            // Fallback tanpa parse_mode jika terdapat karakter underscore/simbol yang gagal di-parse Markdown Telegram
-            if (! $res->successful()) {
-                unset($payload['parse_mode']);
-                $payload['text'] = str_replace(['*', '`', '_'], '', $cleanText);
-                $fallbackRes = $telegramHttp()->post("https://api.telegram.org/bot{$botToken}/sendMessage", $payload);
+                // Fallback tanpa parse_mode hanya jika API Telegram menolak format Markdown (HTTP 400)
+                if ($res->status() === 400) {
+                    unset($payload['parse_mode']);
+                    $payload['text'] = str_replace(['*', '`', '_'], '', $cleanText);
+                    $fallbackRes = $telegramHttp()->post("https://api.telegram.org/bot{$botToken}/sendMessage", $payload);
 
-                if (! $fallbackRes->successful()) {
-                    Log::warning('Telegram sendMessage ditolak API Telegram.', [
-                        'status' => $fallbackRes->status(),
-                        'body' => mb_substr($fallbackRes->body(), 0, 300),
+                    if (! $fallbackRes->successful()) {
+                        Log::warning('Telegram sendMessage ditolak API Telegram.', [
+                            'status' => $fallbackRes->status(),
+                            'body' => mb_substr($fallbackRes->body(), 0, 300),
+                        ]);
+                    }
+                } elseif (! $res->successful()) {
+                    Log::warning('Telegram sendMessage gagal.', [
+                        'status' => $res->status(),
+                        'body' => mb_substr($res->body(), 0, 300),
                     ]);
                 }
+            } catch (\Throwable $e) {
+                Cache::put('telegram_unreachable', true, now()->addSeconds(30));
+                $safeMessage = preg_replace('/\/bot[^\/\s]+/', '/bot<TOKEN>', $e->getMessage()) ?? $e->getMessage();
+                Log::warning('Gagal mengirim notifikasi Telegram (dilewati 30 detik): '.$safeMessage);
             }
-        } catch (\Throwable $e) {
-            Cache::put('telegram_unreachable', true, now()->addMinutes(2));
-            $safeMessage = preg_replace('/\/bot[^\/\s]+/', '/bot<TOKEN>', $e->getMessage()) ?? $e->getMessage();
-            Log::warning('Gagal mengirim notifikasi Telegram (dilewati 2 menit): '.$safeMessage);
+        };
+
+        if (app()->runningUnitTests() || app()->runningInConsole()) {
+            $sendNow();
+
+            return;
         }
+
+        defer($sendNow);
     }
 
     /**
@@ -316,7 +332,7 @@ class ChiliVisionApiController extends Controller
 
         $inlineKeyboard = [
             [
-                ['text' => '✅ Ya, Semprot Pestisida (5s)', 'callback_data' => 'confirm_pesticide_yes'],
+                ['text' => '✅ Ya, Semprot Pestisida (2s)', 'callback_data' => 'confirm_pesticide_yes'],
                 ['text' => '❌ Tidak, Jangan Semprot', 'callback_data' => 'confirm_pesticide_no'],
             ],
         ];
@@ -598,7 +614,7 @@ class ChiliVisionApiController extends Controller
                 'group_key' => '2_sensor_soil_moisture',
                 'title' => '2. API Sensor Soil Moisture (Kelembapan Tanah)',
                 'icon' => '🌱',
-                'note' => 'Alur: web > chatbot > database. Jika kelembapan tanah < 30% (Kering), sistem otomatis menjadwalkan penyemprotan air selama 5 detik.',
+                'note' => 'Alur: web > chatbot > database. Jika kelembapan tanah < 30% (Kering), sistem otomatis menjadwalkan penyemprotan air selama 2 detik.',
                 'items' => [
                     [
                         'method' => 'GET',
@@ -681,7 +697,7 @@ class ChiliVisionApiController extends Controller
                         'sample_payload' => [
                             'trigger_mode' => 'manual',
                             'triggered_by' => 'api_docs_test',
-                            'duration_seconds' => 5,
+                            'duration_seconds' => 2,
                             'notes' => 'Pencatatan histori pestisida dari halaman dokumentasi API.',
                         ],
                     ],
@@ -713,7 +729,7 @@ class ChiliVisionApiController extends Controller
                         'sample_payload' => [
                             'trigger_mode' => 'manual',
                             'triggered_by' => 'api_docs_test',
-                            'duration_seconds' => 5,
+                            'duration_seconds' => 2,
                             'soil_moisture' => 42.0,
                             'notes' => 'Pencatatan histori air dari halaman dokumentasi API.',
                         ],
@@ -733,10 +749,10 @@ class ChiliVisionApiController extends Controller
                         'aliases' => ['/api/penyemprotan-manual'],
                         'handler' => 'ChiliVisionApiController@triggerManualSpray',
                         'description' => 'Memicu penyemprotan manual air atau pestisida, mencatat ke histori, dan memberi tahu Chatbot/Telegram.',
-                        'parameters' => "JSON / Form:\n• type (atau jenis): 'water' / 'air' atau 'pesticide' / 'pestisida'\n• duration_seconds (opsional, 1–60 detik, default: 5)\n• triggered_by / source (opsional, default: 'web')\n• notes (opsional)",
+                        'parameters' => "JSON / Form:\n• type (atau jenis): 'water' / 'air' atau 'pesticide' / 'pestisida'\n• duration_seconds (opsional, 1–60 detik, default: 2)\n• triggered_by / source (opsional, default: 'web')\n• notes (opsional)",
                         'sample_payload' => [
                             'type' => 'water',
-                            'duration_seconds' => 5,
+                            'duration_seconds' => 2,
                             'triggered_by' => 'web',
                             'notes' => 'Uji semprot manual dari dokumentasi API',
                         ],
@@ -959,7 +975,7 @@ class ChiliVisionApiController extends Controller
      */
     public function predictAndStoreLeaf(Request $request): JsonResponse
     {
-        $modelId = $request->query('model_id', $request->input('model_id', 'yolov8n-chili'));
+        $modelId = $request->query('model_id', $request->input('model_id', $this->leafInference->getSelectedModelId()));
         $forceSave = filter_var($request->query('force_save', $request->input('force_save', false)), FILTER_VALIDATE_BOOLEAN);
 
         $defs = $this->getModelDefinitions();
@@ -1282,7 +1298,7 @@ class ChiliVisionApiController extends Controller
 
         if ($isDry) {
             $status = 'Kering';
-            $recommendation = "Tanah terdeteksi kering (<{$threshold}%). Sistem otomatis menyemprotkan air selama 5 detik.";
+            $recommendation = "Tanah terdeteksi kering (<{$threshold}%). Sistem otomatis menyemprotkan air selama 2 detik.";
         } elseif ($moisture <= 70.0) {
             $status = 'Optimal';
             $recommendation = "Kelembapan tanah ideal untuk pertumbuhan tanaman cabai ({$threshold}%–70%).";
@@ -1318,7 +1334,7 @@ class ChiliVisionApiController extends Controller
                     'type' => 'water',
                     'trigger_mode' => 'auto_dry_soil',
                     'triggered_by' => 'sensor_tanah_kering',
-                    'duration_seconds' => 5,
+                    'duration_seconds' => 2,
                     'status' => 'queued',
                     'leaf_condition' => $latestLeaf ? $this->leafInference->formatClassName((string) $latestLeaf->class_name) : 'Belum ada deteksi',
                     'soil_moisture' => $moisture,
@@ -1328,7 +1344,7 @@ class ChiliVisionApiController extends Controller
                 $formattedAutoSpray = $this->formatSprayHistory($autoWaterSprayRecord);
                 $chatNotificationText = "🌱💧 **[Tanah Kering Terdeteksi — Semprot Air Otomatis!]**\n"
                     ."• Kelembapan Tanah: **{$moisture}%** (ADC: {$adcValue}) — Status: **Kering (<{$threshold}%)**\n"
-                    ."• Tindakan Otomatis: **Pompa Air langsung menyemprot otomatis selama 5 detik!**\n"
+                    ."• Tindakan Otomatis: **Pompa Air langsung menyemprot otomatis selama 2 detik!**\n"
                     ."• Waktu Disemprot: **{$formattedAutoSpray['sprayed_at_formatted']}**\n"
                     .'Data sensor & histori penyemprotan air terakhir telah disimpan ke database TiDB Cloud.';
             } else {
@@ -1576,7 +1592,7 @@ class ChiliVisionApiController extends Controller
             'type' => 'pesticide',
             'trigger_mode' => $validated['trigger_mode'] ?? 'auto',
             'triggered_by' => $validated['triggered_by'] ?? 'api',
-            'duration_seconds' => $validated['duration_seconds'] ?? 5,
+            'duration_seconds' => $validated['duration_seconds'] ?? 2,
             'status' => 'completed',
             'leaf_condition' => $this->leafInference->formatClassName((string) ($validated['leaf_condition'] ?? ($latestLeaf->class_name ?? 'Tidak diketahui'))),
             'soil_moisture' => SoilMoistureReading::latest('id')->value('moisture_percent'),
@@ -1642,7 +1658,7 @@ class ChiliVisionApiController extends Controller
             'type' => 'water',
             'trigger_mode' => $validated['trigger_mode'] ?? 'auto',
             'triggered_by' => $validated['triggered_by'] ?? 'api',
-            'duration_seconds' => $validated['duration_seconds'] ?? 5,
+            'duration_seconds' => $validated['duration_seconds'] ?? 2,
             'status' => 'completed',
             'leaf_condition' => ($latestLeafName = LeafDetection::latest('id')->value('class_name')) !== null
                 ? $this->leafInference->formatClassName((string) $latestLeafName)
@@ -1681,7 +1697,7 @@ class ChiliVisionApiController extends Controller
         }
 
         $triggeredBy = $request->input('triggered_by', $request->input('source', 'web'));
-        $duration = (int) $request->input('duration_seconds', 5);
+        $duration = (int) $request->input('duration_seconds', 2);
         $duration = max(1, min(60, $duration));
 
         $record = $this->executeManualSprayAction($type, $triggeredBy, $duration, $request->input('notes'));
@@ -1704,7 +1720,7 @@ class ChiliVisionApiController extends Controller
     /**
      * Helper internal untuk menjalankan penyemprotan manual (dipakai oleh Tombol Web & Command Chatbot)
      */
-    private function executeManualSprayAction(string $type, string $triggeredBy, int $durationSeconds = 5, ?string $customNotes = null): SprayHistory
+    private function executeManualSprayAction(string $type, string $triggeredBy, int $durationSeconds = 2, ?string $customNotes = null): SprayHistory
     {
         $latestLeaf = $this->formatLeafDetectionRecord(LeafDetection::latest('id')->first());
         $latestSoil = SoilMoistureReading::latest('id')->first();
@@ -1760,7 +1776,7 @@ class ChiliVisionApiController extends Controller
     {
         $pendingMsgs = ChatbotMessage::where('intent', 'ask_pesticide_confirmation')
             ->latest('id')
-            ->take(10)
+            ->take(5)
             ->get();
 
         foreach ($pendingMsgs as $msg) {
@@ -1970,7 +1986,7 @@ class ChiliVisionApiController extends Controller
         $actionData = null;
 
         // Deteksi durasi opsional di command, misal "semprot air 10 detik"
-        $duration = 5;
+        $duration = 2;
         if (preg_match('/(\d+)\s*(detik|s|sec)/i', $userText, $matches)) {
             $duration = max(1, min(60, (int) $matches[1]));
         }
@@ -2174,8 +2190,21 @@ class ChiliVisionApiController extends Controller
         elseif (str_contains($lower, 'histori') || str_contains($lower, 'riwayat') || str_contains($lower, 'kapan') || str_contains($lower, 'jadwal') || $lower === '/histori') {
             $intent = 'check_history';
             $scheduleInfo = $this->evaluateTwoDayPesticideSchedule();
-            $lastWater = $this->formatSprayHistory(SprayHistory::where('type', 'water')->orderByDesc('sprayed_at')->orderByDesc('id')->first());
-            $lastPesticide = $this->formatSprayHistory(SprayHistory::where('type', 'pesticide')->orderByDesc('sprayed_at')->orderByDesc('id')->first());
+            $cachedSnap = ! app()->runningUnitTests() ? Cache::get('dashboard_state_db_snapshot') : null;
+            if (is_array($cachedSnap) && array_key_exists('last_water_spray', $cachedSnap) && array_key_exists('last_pesticide_spray', $cachedSnap)) {
+                $lastWater = $cachedSnap['last_water_spray'];
+                $lastPesticide = $cachedSnap['last_pesticide_spray'];
+            } else {
+                $recentSprays = SprayHistory::orderByDesc('sprayed_at')->orderByDesc('id')->take(10)->get();
+                $lastWater = $this->formatSprayHistory(
+                    $recentSprays->firstWhere('type', 'water')
+                        ?? SprayHistory::where('type', 'water')->orderByDesc('sprayed_at')->orderByDesc('id')->first()
+                );
+                $lastPesticide = $this->formatSprayHistory(
+                    $recentSprays->firstWhere('type', 'pesticide')
+                        ?? SprayHistory::where('type', 'pesticide')->orderByDesc('sprayed_at')->orderByDesc('id')->first()
+                );
+            }
 
             $waterThreshold = $this->getAutoWaterThreshold();
             $waterStr = $lastWater ? "**{$lastWater['sprayed_at_formatted']}** ({$lastWater['time_ago']} via `{$lastWater['triggered_by']}`)" : 'Belum pernah disemprot';
@@ -2230,16 +2259,43 @@ class ChiliVisionApiController extends Controller
         else {
             $intent = 'status_help';
             $scheduleInfo = $this->evaluateTwoDayPesticideSchedule();
-            $leaf = LeafDetection::latest('id')->first();
-            $soil = SoilMoistureReading::latest('id')->first();
-            $dht = Dht11Reading::latest('id')->first();
-            $lastWater = $this->formatSprayHistory(SprayHistory::where('type', 'water')->orderByDesc('sprayed_at')->orderByDesc('id')->first());
-            $lastPest = $this->formatSprayHistory(SprayHistory::where('type', 'pesticide')->orderByDesc('sprayed_at')->orderByDesc('id')->first());
+            $cachedSnap = ! app()->runningUnitTests() ? Cache::get('dashboard_state_db_snapshot') : null;
+            if (is_array($cachedSnap) && array_key_exists('latest_leaf', $cachedSnap)) {
+                $leafArr = $cachedSnap['latest_leaf'];
+                $soilArr = $cachedSnap['soil_moisture'] ?? null;
+                $dhtArr = $cachedSnap['dht11'] ?? null;
+                $lastWater = $cachedSnap['last_water_spray'] ?? null;
+                $lastPest = $cachedSnap['last_pesticide_spray'] ?? null;
+
+                $leafStr = is_array($leafArr)
+                    ? $this->leafInference->formatClassName((string) ($leafArr['class_name'] ?? '')).' ('.round(((float) ($leafArr['confidence'] ?? 0)) * 100, 1).'%)'
+                    : 'Belum ada data';
+                $soilStr = is_array($soilArr)
+                    ? ($soilArr['moisture_percent'] ?? '-').'% ('.($soilArr['status'] ?? '-').')'
+                    : 'Belum ada data';
+                $dhtStr = is_array($dhtArr)
+                    ? ($dhtArr['temperature'] ?? '-').'°C / '.($dhtArr['humidity'] ?? '-').'% ('.($dhtArr['status'] ?? '-').')'
+                    : 'Belum ada data';
+            } else {
+                $leaf = LeafDetection::latest('id')->first();
+                $soil = SoilMoistureReading::latest('id')->first();
+                $dht = Dht11Reading::latest('id')->first();
+                $recentSprays = SprayHistory::orderByDesc('sprayed_at')->orderByDesc('id')->take(10)->get();
+                $lastWater = $this->formatSprayHistory(
+                    $recentSprays->firstWhere('type', 'water')
+                        ?? SprayHistory::where('type', 'water')->orderByDesc('sprayed_at')->orderByDesc('id')->first()
+                );
+                $lastPest = $this->formatSprayHistory(
+                    $recentSprays->firstWhere('type', 'pesticide')
+                        ?? SprayHistory::where('type', 'pesticide')->orderByDesc('sprayed_at')->orderByDesc('id')->first()
+                );
+
+                $leafStr = $leaf ? $this->leafInference->formatClassName((string) $leaf->class_name).' ('.round($leaf->confidence * 100, 1).'%)' : 'Belum ada data';
+                $soilStr = $soil ? "{$soil->moisture_percent}% ({$soil->status})" : 'Belum ada data';
+                $dhtStr = $dht ? "{$dht->temperature}°C / {$dht->humidity}% ({$dht->status})" : 'Belum ada data';
+            }
 
             $waterThreshold = $this->getAutoWaterThreshold();
-            $leafStr = $leaf ? $this->leafInference->formatClassName((string) $leaf->class_name).' ('.round($leaf->confidence * 100, 1).'%)' : 'Belum ada data';
-            $soilStr = $soil ? "{$soil->moisture_percent}% ({$soil->status})" : 'Belum ada data';
-            $dhtStr = $dht ? "{$dht->temperature}°C / {$dht->humidity}% ({$dht->status})" : 'Belum ada data';
             $waterStr = $lastWater ? $lastWater['sprayed_at_formatted'] : 'Belum ada';
             $pestStr = $lastPest ? $lastPest['sprayed_at_formatted'] : 'Belum ada';
 
@@ -2256,8 +2312,8 @@ class ChiliVisionApiController extends Controller
                 ."• `model` / `/model` — Pilih model AI yang ingin digunakan\n"
                 ."• `ganti jadwal pestisida 2 hari sekali` — Ubah interval jadwal pestisida\n"
                 ."• `ubah batas semprot air 40%` — Ubah ambang batas kelembapan tanah semprot air otomatis\n"
-                ."• `/semprot_air` — Semprot air secara manual (5 detik)\n"
-                ."• `/semprot_pestisida` — Semprot pestisida secara manual (5 detik)\n"
+                ."• `/semprot_air` — Semprot air secara manual (2 detik)\n"
+                ."• `/semprot_pestisida` — Semprot pestisida secara manual (2 detik)\n"
                 ."• `/cek_daun` — Lihat deteksi gambar daun terakhir di database\n"
                 ."• `/cek_tanah` — Lihat data terakhir sensor Soil Moisture\n"
                 ."• `/cek_suhu` — Lihat data terakhir sensor DHT22\n"
@@ -2349,8 +2405,30 @@ class ChiliVisionApiController extends Controller
         $lastActivity = Cache::get('esp32_last_activity');
         $now = now('Asia/Jakarta');
 
-        $pendingWaterCount = SprayHistory::where('type', 'water')->where('status', 'queued')->count();
-        $pendingPesticideCount = SprayHistory::where('type', 'pesticide')->where('status', 'queued')->count();
+        $fetchPendingCounts = static function (): array {
+            try {
+                $counts = SprayHistory::query()
+                    ->selectRaw('type, COUNT(*) as total')
+                    ->where('status', 'queued')
+                    ->whereIn('type', ['water', 'pesticide'])
+                    ->groupBy('type')
+                    ->pluck('total', 'type');
+
+                return [
+                    'water' => (int) ($counts['water'] ?? 0),
+                    'pesticide' => (int) ($counts['pesticide'] ?? 0),
+                ];
+            } catch (\Throwable) {
+                return ['water' => 0, 'pesticide' => 0];
+            }
+        };
+
+        $pendingCounts = app()->runningUnitTests()
+            ? $fetchPendingCounts()
+            : Cache::remember('esp32_pending_spray_counts', now()->addSeconds(15), $fetchPendingCounts);
+
+        $pendingWaterCount = (int) ($pendingCounts['water'] ?? 0);
+        $pendingPesticideCount = (int) ($pendingCounts['pesticide'] ?? 0);
         $offlineThresholdSeconds = 45;
 
         if (! is_string($rawLastSeen) || trim($rawLastSeen) === '') {
@@ -2710,7 +2788,7 @@ class ChiliVisionApiController extends Controller
 
         $snapshot = app()->runningUnitTests()
             ? $buildSnapshot()
-            : Cache::remember('dashboard_state_db_snapshot', now()->addSeconds(5), $buildSnapshot);
+            : Cache::flexible('dashboard_state_db_snapshot', [8, 60], $buildSnapshot);
 
         return response()->json([
             'status' => 'success',
@@ -2752,39 +2830,72 @@ class ChiliVisionApiController extends Controller
             $this->recordEsp32Heartbeat('poll');
         }
 
-        // Evaluasi jadwal pestisida setiap kali ESP32 melakukan polling
-        $pesticideSchedule = $this->evaluateTwoDayPesticideSchedule();
-
-        $queuedSprays = SprayHistory::where('status', 'queued')
-            ->whereIn('type', ['water', 'pesticide'])
-            ->orderBy('id')
-            ->get();
-
-        $pendingWater = $queuedSprays->firstWhere('type', 'water');
-        $pendingPesticide = $queuedSprays->firstWhere('type', 'pesticide');
+        // Evaluasi jadwal pestisida (di-cache saat belum jatuh tempo agar polling ESP32 tidak membebani TiDB Cloud)
+        try {
+            $pesticideSchedule = $this->evaluateTwoDayPesticideSchedule();
+        } catch (\Throwable $e) {
+            Log::warning('Gagal mengevaluasi jadwal pestisida saat polling ESP32: '.$e->getMessage());
+            $intervalHours = $this->getPesticideScheduleIntervalHours();
+            $pesticideSchedule = [
+                'schedule_mode' => 'interval',
+                'interval_hours' => $intervalHours,
+                'interval_label' => $this->formatScheduleIntervalLabel($intervalHours),
+                'next_spray_formatted' => '-',
+                'target_datetime' => null,
+            ];
+        }
 
         $sprayWater = false;
         $waterDuration = 0;
-        if ($pendingWater) {
-            $sprayWater = true;
-            $waterDuration = (int) $pendingWater->duration_seconds;
-            if ($isRealEsp32) {
-                $pendingWater->update(['status' => 'completed']);
-            }
-        }
-
         $sprayPesticide = false;
         $pesticideDuration = 0;
-        if ($pendingPesticide) {
-            $sprayPesticide = true;
-            $pesticideDuration = (int) $pendingPesticide->duration_seconds;
-            if ($isRealEsp32) {
-                $pendingPesticide->update(['status' => 'completed']);
+
+        $cachedQueuedSnapshot = app()->runningUnitTests() ? null : Cache::get('esp32_queued_sprays_snapshot');
+        $needsDbCheckForQueue = ! is_array($cachedQueuedSnapshot) || (bool) ($cachedQueuedSnapshot['has_queued'] ?? true);
+
+        if ($needsDbCheckForQueue) {
+            try {
+                $queuedSprays = SprayHistory::where('status', 'queued')
+                    ->whereIn('type', ['water', 'pesticide'])
+                    ->orderBy('id')
+                    ->get();
+
+                $pendingWater = $queuedSprays->firstWhere('type', 'water');
+                $pendingPesticide = $queuedSprays->firstWhere('type', 'pesticide');
+
+                if ($pendingWater) {
+                    $sprayWater = true;
+                    $waterDuration = (int) $pendingWater->duration_seconds;
+                    if ($isRealEsp32) {
+                        $pendingWater->update(['status' => 'completed']);
+                    }
+                }
+
+                if ($pendingPesticide) {
+                    $sprayPesticide = true;
+                    $pesticideDuration = (int) $pendingPesticide->duration_seconds;
+                    if ($isRealEsp32) {
+                        $pendingPesticide->update(['status' => 'completed']);
+                    }
+                }
+
+                if (! app()->runningUnitTests()) {
+                    $stillHasQueued = $queuedSprays->count() > (($isRealEsp32 ? (int) $sprayWater + (int) $sprayPesticide : 0));
+                    Cache::put('esp32_queued_sprays_snapshot', [
+                        'has_queued' => $stillHasQueued,
+                    ], now()->addSeconds(20));
+                }
+            } catch (\Throwable $e) {
+                Log::warning('Gagal membaca antrean semprot ESP32 dari TiDB Cloud: '.$e->getMessage());
             }
         }
 
         $fetchLatestLeaf = function (): array {
-            $latestLeaf = $this->formatLeafDetectionRecord(LeafDetection::latest('id')->first());
+            try {
+                $latestLeaf = $this->formatLeafDetectionRecord(LeafDetection::latest('id')->first());
+            } catch (\Throwable) {
+                $latestLeaf = null;
+            }
             $className = $latestLeaf->class_name ?? 'Belum ada deteksi';
 
             return [

@@ -1,8 +1,8 @@
 # Script untuk menghentikan seluruh layanan ChiliVision (Laravel, FastAPI, Scheduler, Telegram Bot)
 Write-Host "Menghentikan seluruh layanan ChiliVision..." -ForegroundColor Yellow
 
-# 1. Hentikan Laravel Server / Apache (Port 8000) & PHP Worker Pool (8101-8106)
-$port8000 = Get-NetTCPConnection -LocalPort 8000,8101,8102,8103,8104,8105,8106 -State Listen -ErrorAction SilentlyContinue
+# 1. Hentikan Laravel Server / Apache (Port 8000) & PHP Worker Pool (8101-8110)
+$port8000 = Get-NetTCPConnection -LocalPort 8000,8101,8102,8103,8104,8105,8106,8107,8108,8109,8110 -State Listen -ErrorAction SilentlyContinue
 if ($port8000) {
     $port8000 | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
     Write-Host "[OK] Server Laravel/Apache & PHP Worker Pool dihentikan." -ForegroundColor Green
@@ -11,7 +11,7 @@ if ($port8000) {
 }
 $apacheProcs = Get-CimInstance Win32_Process | Where-Object {
     ($_.Name -eq "httpd.exe" -and $_.CommandLine -match "storage\\apache\\httpd\.conf") -or
-    ($_.Name -eq "php.exe" -and $_.CommandLine -match "127\.0\.0\.1:810[1-6]")
+    ($_.Name -eq "php.exe" -and $_.CommandLine -match "127\.0\.0\.1:81(0[1-9]|10)")
 }
 if ($apacheProcs) {
     $apacheProcs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }

@@ -46,7 +46,7 @@ class PesticideScheduleService
      */
     public function getTargetDuration(): int
     {
-        $duration = (int) Cache::get('pesticide_schedule_target_duration', 5);
+        $duration = (int) Cache::get('pesticide_schedule_target_duration', 2);
 
         return max(1, min(60, $duration));
     }
@@ -58,6 +58,7 @@ class PesticideScheduleService
     {
         Cache::forget('pesticide_schedule_target_at');
         Cache::forget('pesticide_schedule_target_duration');
+        Cache::forget('pesticide_schedule_eval_snapshot');
     }
 
     /**
@@ -104,6 +105,7 @@ class PesticideScheduleService
 
         Cache::forever('pesticide_schedule_target_at', $targetTime->toIso8601String());
         Cache::forever('pesticide_schedule_target_duration', max(1, min(60, $duration)));
+        Cache::forget('pesticide_schedule_eval_snapshot');
 
         return [
             'ok' => true,
@@ -270,15 +272,35 @@ class PesticideScheduleService
         $intervalHours = $this->getIntervalHours();
         $intervalLabel = $this->formatIntervalLabel($intervalHours);
         $intervalDays = ($intervalHours % 24 === 0) ? (int) ($intervalHours / 24) : round($intervalHours / 24, 1);
+        $now = now('Asia/Jakarta');
+        $targetAt = $this->getTargetAt();
+        $fingerprint = $intervalHours.'|'.($targetAt?->toIso8601String() ?? 'none');
+
+        if (! app()->runningUnitTests()) {
+            $cached = Cache::get('pesticide_schedule_eval_snapshot');
+            if (
+                is_array($cached)
+                && ($cached['fingerprint'] ?? null) === $fingerprint
+                && is_array($cached['payload'] ?? null)
+                && isset($cached['payload']['next_spray_at'])
+            ) {
+                $cachedNext = Carbon::parse((string) $cached['payload']['next_spray_at'])->timezone('Asia/Jakarta');
+                if ($now->lessThan($cachedNext)) {
+                    $payload = $cached['payload'];
+                    $payload['auto_triggered_now'] = false;
+                    $payload['time_until_next'] = $cachedNext->diffForHumans($now, ['parts' => 2]);
+
+                    return $payload;
+                }
+            }
+        }
 
         $lastPesticide = SprayHistory::where('type', 'pesticide')
             ->orderByDesc('sprayed_at')
             ->orderByDesc('id')
             ->first();
 
-        $now = now('Asia/Jakarta');
         $autoTriggeredNow = false;
-        $targetAt = $this->getTargetAt();
         $scheduleMode = 'interval';
 
         $lastTime = ($lastPesticide && $lastPesticide->sprayed_at)
@@ -331,7 +353,7 @@ class PesticideScheduleService
                     'type' => 'pesticide',
                     'trigger_mode' => 'schedule_'.$intervalHours.'_hours',
                     'triggered_by' => 'jadwal_pestisida',
-                    'duration_seconds' => 5,
+                    'duration_seconds' => 2,
                     'status' => 'queued',
                     'leaf_condition' => $latestLeaf->class_name ?? 'Jadwal Rutin '.$intervalLabel,
                     'soil_moisture' => $latestSoil->moisture_percent ?? null,
@@ -342,7 +364,7 @@ class PesticideScheduleService
                 $lastTime = $now;
                 $nextSchedule = $lastTime->copy()->addHours($intervalHours);
 
-                $msgText = "🗓️🧪 [Jadwal Pestisida {$intervalLabel}] Waktu penyemprotan pestisida terakhir sudah mencapai **{$intervalLabel} ({$intervalHours} jam)**. Pompa pestisida otomatis dijalankan selama **5 detik** dan jadwal berikutnya diatur ke **".$nextSchedule->format('d M Y, H:i:s').' WIB**.';
+                $msgText = "🗓️🧪 [Jadwal Pestisida {$intervalLabel}] Waktu penyemprotan pestisida terakhir sudah mencapai **{$intervalLabel} ({$intervalHours} jam)**. Pompa pestisida otomatis dijalankan selama **2 detik** dan jadwal berikutnya diatur ke **".$nextSchedule->format('d M Y, H:i:s').' WIB**.';
                 ChatbotMessage::create([
                     'sender' => 'bot',
                     'message' => $msgText,
@@ -357,7 +379,7 @@ class PesticideScheduleService
 
         $displayLabel = $scheduleMode === 'target_datetime' ? 'Tanggal Target Khusus' : $intervalLabel;
 
-        return [
+        $result = [
             'policy' => "Pestisida hanya disemprot melalui Tombol/Konfirmasi Manual (Web/Telegram), Target Tanggal Khusus, atau Kondisi Tiap {$intervalLabel} ({$intervalHours} Jam).",
             'schedule_mode' => $scheduleMode,
             'target_datetime' => $targetAt?->toIso8601String(),
@@ -371,5 +393,15 @@ class PesticideScheduleService
             'next_spray_formatted' => $nextSchedule->format('d M Y, H:i:s').' WIB',
             'time_until_next' => $nextSchedule->diffForHumans($now, ['parts' => 2]),
         ];
+
+        if (! app()->runningUnitTests()) {
+            $finalFingerprint = $intervalHours.'|'.($targetAt?->toIso8601String() ?? 'none');
+            Cache::put('pesticide_schedule_eval_snapshot', [
+                'fingerprint' => $finalFingerprint,
+                'payload' => $result,
+            ], now()->addSeconds(25));
+        }
+
+        return $result;
     }
 }
