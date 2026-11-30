@@ -68,8 +68,8 @@ if ($cfExe) {
 
         if ($cfTunnelToken) {
             $displayUrl = if ($cfPublicUrl) { $cfPublicUrl } else { "https://chilivision.me" }
-            Write-Host "Menjalankan Cloudflare Named Tunnel ($displayUrl) ..." -ForegroundColor Cyan
-            Start-Process -WindowStyle Hidden -FilePath $cfExe -ArgumentList "tunnel", "--no-autoupdate", "run", "--token", $cfTunnelToken -RedirectStandardError $cfLog
+            Write-Host "Menjalankan Cloudflare Named Tunnel ($displayUrl) via HTTP/2 ..." -ForegroundColor Cyan
+            Start-Process -WindowStyle Hidden -FilePath $cfExe -ArgumentList "tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token", $cfTunnelToken -RedirectStandardError $cfLog
             $registered = $false
             for ($i = 0; $i -lt 20; $i++) {
                 Start-Sleep -Milliseconds 500
@@ -89,8 +89,8 @@ if ($cfExe) {
             }
             Write-Host "============================================================" -ForegroundColor Green
         } else {
-            Write-Host "Menjalankan Cloudflare Quick Tunnel (HTTPS publik ke port 8000) ..." -ForegroundColor Cyan
-            Start-Process -WindowStyle Hidden -FilePath $cfExe -ArgumentList "tunnel", "--url", "http://127.0.0.1:8000", "--no-autoupdate" -RedirectStandardError $cfLog
+            Write-Host "Menjalankan Cloudflare Quick Tunnel (HTTPS publik ke port 8000 via HTTP/2) ..." -ForegroundColor Cyan
+            Start-Process -WindowStyle Hidden -FilePath $cfExe -ArgumentList "tunnel", "--url", "http://127.0.0.1:8000", "--protocol", "http2", "--no-autoupdate" -RedirectStandardError $cfLog
             $cfUrl = $null
             for ($i = 0; $i -lt 30; $i++) {
                 Start-Sleep -Milliseconds 500
@@ -125,15 +125,15 @@ if ($cfExe) {
     Write-Host "[Info] cloudflared tidak ditemukan; server hanya berjalan secara lokal." -ForegroundColor Gray
 }
 
-# 5. Restart proses lama di port 8000 / worker 8101-8106 lalu jalankan Apache Multi-Worker + PHP Pool
-$port8000 = Get-NetTCPConnection -LocalPort 8000,8101,8102,8103,8104,8105,8106 -State Listen -ErrorAction SilentlyContinue
+# 5. Restart proses lama di port 8000 / worker 8101-8110 lalu jalankan Apache Multi-Worker + PHP Pool
+$port8000 = Get-NetTCPConnection -LocalPort 8000,8101,8102,8103,8104,8105,8106,8107,8108,8109,8110 -State Listen -ErrorAction SilentlyContinue
 if ($port8000) {
     Write-Host "Menghentikan proses lama di port 8000 / PHP worker agar dapat dijalankan bersih..." -ForegroundColor Yellow
     $port8000 | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 1
 }
 Get-CimInstance Win32_Process | Where-Object {
-    ($_.Name -eq "php.exe" -and ($_.CommandLine -match "artisan serve" -or $_.CommandLine -match "127\.0\.0\.1:810[1-6]")) -or
+    ($_.Name -eq "php.exe" -and ($_.CommandLine -match "artisan serve" -or $_.CommandLine -match "127\.0\.0\.1:81(0[1-9]|10)")) -or
     ($_.Name -eq "httpd.exe" -and $_.CommandLine -match [regex]::Escape("storage\apache\httpd.conf"))
 } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -150,12 +150,12 @@ if ((Test-Path $apacheExe) -and $phpCmd -and (Test-Path $laravelRouter)) {
     $apacheErrorLog = (Join-Path $ProjectRoot "storage\logs\apache-error.log") -replace '\\', '/'
     $apachePid = (Join-Path $apacheDir "httpd.pid") -replace '\\', '/'
 
-    $workerPorts = 8101..8106
+    $workerPorts = 8101..8110
     $workerProcs = foreach ($wPort in $workerPorts) {
         Start-Process -WindowStyle Hidden -FilePath $phpCmd -WorkingDirectory (Join-Path $ProjectRoot "public") -ArgumentList "-S", "127.0.0.1:$wPort", "..\vendor\laravel\framework\src\Illuminate\Foundation\resources\server.php" -PassThru
     }
 
-    $balancerMembers = ($workerPorts | ForEach-Object { "    BalancerMember http://127.0.0.1:$_ disablereuse=On retry=0 timeout=60" }) -join "`r`n"
+    $balancerMembers = ($workerPorts | ForEach-Object { "    BalancerMember http://127.0.0.1:$_ disablereuse=On retry=0 timeout=20" }) -join "`r`n"
 
     $httpdConf = @"
 ServerRoot "E:/xampp/apache"
